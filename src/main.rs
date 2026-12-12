@@ -18,9 +18,9 @@ use raddy::proxy::ProxyService;
 use raddy::tls::build_tls_settings;
 
 const H2_STREAM_WINDOW_SIZE: u32 = 8 * 1024 * 1024;
-const H2_CONNECTION_WINDOW_SIZE: u32 = 16 * 1024 * 1024;
+const H2_CONNECTION_WINDOW_SIZE: u32 = 32 * 1024 * 1024;
 const H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
-const H2_MAX_CONCURRENT_STREAMS: u32 = 256;
+const H2_MAX_CONCURRENT_STREAMS: u32 = 512;
 
 fn build_h2_options() -> pingora::protocols::http::v2::server::H2Options {
     let mut h2_options = pingora::protocols::http::v2::server::default_h2_options();
@@ -220,7 +220,7 @@ fn main() {
     server.bootstrap();
 
     // Setup HTTP listener
-    if let Some(addr) = config.http_addr() {
+    let http_handle = if let Some(addr) = config.http_addr() {
         info!("Initializing HTTP listener on {}", addr);
         let proxy_service = ProxyService::new(config.clone(), false, challenge_store.clone());
         let mut http_proxy = http_proxy_service(&server.configuration, proxy_service);
@@ -233,8 +233,10 @@ fn main() {
         }
 
         http_proxy.add_tcp(&addr);
-        server.add_service(http_proxy);
-    }
+        Some(server.add_service(http_proxy))
+    } else {
+        None
+    };
 
     // Setup HTTPS listener
     if let Some(addr) = config.https_addr() {
@@ -259,15 +261,72 @@ fn main() {
 
     // Setup HTTP/3 listener if enabled
     if config.is_http3_enabled() {
-        if let (Some(h3_addr), Some(h2_target)) = (config.http3_addr(), config.h2_target()) {
+        let mut internal_h2c_handle = None;
+        let h2_target = match config.h2_target() {
+            Some(target) => Some(target),
+            None => match std::net::TcpListener::bind("127.0.0.1:0") {
+                Ok(probe) => {
+                    let internal_addr = probe.local_addr().map(|a| a.to_string());
+                    drop(probe);
+                    match internal_addr {
+                        Ok(addr) => {
+                            info!(
+                                "Initializing internal loopback H2c listener for HTTP/3 on {}",
+                                addr
+                            );
+                            let proxy_service = ProxyService::new_internal_h3(
+                                config.clone(),
+                                challenge_store.clone(),
+                            );
+                            let mut internal_proxy =
+                                http_proxy_service(&server.configuration, proxy_service);
+                            let mut options = pingora::apps::HttpServerOptions::default();
+                            options.h2c = true;
+                            if let Some(logic) = internal_proxy.app_logic_mut() {
+                                logic.server_options = Some(options);
+                                logic.h2_options = Some(build_h2_options());
+                            }
+                            internal_proxy.add_tcp(&addr);
+                            internal_h2c_handle = Some(server.add_service(internal_proxy));
+                            Some((addr, false))
+                        }
+                        Err(e) => {
+                            error!("Failed to inspect internal H2c loopback address: {}", e);
+                            None
+                        }
+                    }
+                }
+                Err(e) => {
+                    error!(
+                        "Failed to reserve loopback port for internal H2c listener: {}",
+                        e
+                    );
+                    None
+                }
+            },
+        };
+
+        if let (Some(h3_addr), Some(h2_target)) = (config.http3_addr(), h2_target) {
             info!("Initializing HTTP/3 listener on UDP {}", h3_addr);
-            let h3_service = Http3Service::new(
-                config.clone(),
-                cert_store.clone(),
-                h3_addr,
-                h2_target,
-            );
-            server.add_service(background_service("http3 proxy", h3_service));
+            let pool_size = config
+                .listen
+                .http3_h2_pool_size
+                .unwrap_or_else(|| (server.configuration.threads.max(1) * 2).clamp(4, 16))
+                .max(1);
+            let h3_service =
+                Http3Service::new(config.clone(), cert_store.clone(), h3_addr, h2_target)
+                    .with_h2_pool_size(pool_size);
+            let mut h3_bg = background_service("http3 proxy", h3_service);
+            // Follow global server worker threads instead of Pingora's default Some(1)
+            h3_bg.threads = None;
+            let h3_handle = server.add_service(h3_bg);
+            if let Some(ref dep) = internal_h2c_handle {
+                h3_handle.add_dependency(dep);
+            } else if config.listen.h2_target_addr.is_none() {
+                if let Some(ref dep) = http_handle {
+                    h3_handle.add_dependency(dep);
+                }
+            }
         } else {
             warn!("HTTP/3 is enabled but address or local HTTP/2 target could not be determined");
         }

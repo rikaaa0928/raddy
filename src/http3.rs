@@ -2,8 +2,9 @@
 //!
 //! This module provides HTTP/3 (over QUIC/UDP) proxying powered by `quinn` and `h3`.
 //! It dynamically resolves TLS certificates from `CertStore` via SNI (`ResolvesServerCert`),
-//! terminates HTTP/3 connections, and reverse-proxies requests to the local
-//! HTTP/2 TCP listener with appropriate `X-Forwarded-*` and `X-Real-IP` headers.
+//! terminates HTTP/3 connections, and reverse-proxies requests over a sharded pool of local
+//! HTTP/2 (`h2c` by default) connections with full-duplex streaming, trailers forwarding,
+//! structured bidirectional cancellation, and `X-Forwarded-*` / `X-Real-IP` headers.
 
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
@@ -11,16 +12,18 @@ use log::{debug, error, info, trace, warn};
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use crate::acme::CertStore;
 use crate::config::Config;
 
 const H2_STREAM_WINDOW_SIZE: u32 = 8 * 1024 * 1024;
-const H2_CONNECTION_WINDOW_SIZE: u32 = 16 * 1024 * 1024;
+const H2_CONNECTION_WINDOW_SIZE: u32 = 32 * 1024 * 1024;
 const H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
+const DEFAULT_HTTP3_MAX_CONCURRENT_STREAMS: u32 = 512;
 
 /// Dynamic SNI certificate resolver for Quinn / Rustls backed by `CertStore`.
 pub struct DynamicQuicCertResolver {
@@ -68,15 +71,40 @@ impl rustls::server::ResolvesServerCert for DynamicQuicCertResolver {
     }
 }
 
-/// Connection pool for local HTTP/2 requests
+#[derive(Clone)]
+struct PooledH2Sender {
+    id: u64,
+    sender: h2::client::SendRequest<Bytes>,
+}
+
+struct H2Shard {
+    sender: Mutex<Option<PooledH2Sender>>,
+    connect_lock: Mutex<()>,
+}
+
+impl H2Shard {
+    fn new() -> Self {
+        Self {
+            sender: Mutex::new(None),
+            connect_lock: Mutex::new(()),
+        }
+    }
+}
+
+/// Sharded, non-blocking connection pool for local HTTP/2 requests.
+///
+/// Mutexes are never held across network connect, TLS/H2 handshakes, or `poll_ready` awaits.
 #[derive(Clone)]
 struct H2ClientPool {
     target_addr: String,
     is_tls: bool,
     stream_window_size: u32,
     connection_window_size: u32,
+    max_concurrent_streams: usize,
     tls_connector: Option<boring::ssl::SslConnector>,
-    current_sender: Arc<Mutex<Option<h2::client::SendRequest<Bytes>>>>,
+    shards: Arc<Vec<H2Shard>>,
+    rr_index: Arc<AtomicUsize>,
+    next_conn_id: Arc<AtomicU64>,
 }
 
 impl H2ClientPool {
@@ -85,6 +113,8 @@ impl H2ClientPool {
         is_tls: bool,
         stream_window_size: u32,
         connection_window_size: u32,
+        max_concurrent_streams: usize,
+        pool_size: usize,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let tls_connector = if is_tls {
             let mut builder = boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls())?;
@@ -95,37 +125,56 @@ impl H2ClientPool {
             None
         };
 
+        let shard_count = pool_size.max(1);
+        let shards = (0..shard_count).map(|_| H2Shard::new()).collect();
+
         Ok(Self {
             target_addr,
             is_tls,
             stream_window_size,
             connection_window_size,
+            max_concurrent_streams: max_concurrent_streams.max(1),
             tls_connector,
-            current_sender: Arc::new(Mutex::new(None)),
+            shards: Arc::new(shards),
+            rr_index: Arc::new(AtomicUsize::new(0)),
+            next_conn_id: Arc::new(AtomicU64::new(1)),
         })
     }
 
     fn h2_client_builder(&self) -> h2::client::Builder {
         let mut builder = h2::client::Builder::new();
         builder
+            .enable_push(false)
+            .initial_max_send_streams(self.max_concurrent_streams)
             .initial_window_size(self.stream_window_size)
             .initial_connection_window_size(self.connection_window_size)
             .max_frame_size(H2_MAX_FRAME_SIZE);
         builder
     }
 
-    async fn get_sender(
+    async fn connect_sender(
         &self,
         sni: &str,
     ) -> Result<h2::client::SendRequest<Bytes>, Box<dyn std::error::Error + Send + Sync>> {
-        let mut guard = self.current_sender.lock().await;
-        if let Some(mut sender) = guard.clone() {
-            if std::future::poll_fn(|cx| sender.poll_ready(cx)).await.is_ok() {
-                return Ok(sender);
+        let mut last_err = None;
+        let mut tcp = None;
+        for attempt in 0..4 {
+            match tokio::net::TcpStream::connect(&self.target_addr).await {
+                Ok(stream) => {
+                    tcp = Some(stream);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused && attempt < 3 => {
+                    last_err = Some(e);
+                    tokio::time::sleep(Duration::from_millis(5 * (attempt as u64 + 1))).await;
+                }
+                Err(e) => return Err(Box::new(e)),
             }
         }
-
-        let tcp = tokio::net::TcpStream::connect(&self.target_addr).await?;
+        let tcp = match tcp {
+            Some(s) => s,
+            None => return Err(Box::new(last_err.expect("connect error recorded"))),
+        };
         let _ = tcp.set_nodelay(true);
         let h2_builder = self.h2_client_builder();
 
@@ -151,8 +200,64 @@ impl H2ClientPool {
             sender
         };
 
-        *guard = Some(sender.clone());
         Ok(sender)
+    }
+
+    async fn evict_if_same(&self, shard_idx: usize, conn_id: u64) {
+        if let Some(shard) = self.shards.get(shard_idx) {
+            let mut guard = shard.sender.lock().await;
+            if guard.as_ref().is_some_and(|c| c.id == conn_id) {
+                *guard = None;
+            }
+        }
+    }
+
+    async fn acquire_sender(
+        &self,
+        sni: &str,
+    ) -> Result<(usize, PooledH2Sender), Box<dyn std::error::Error + Send + Sync>> {
+        let len = self.shards.len();
+        let start = self.rr_index.fetch_add(1, Ordering::Relaxed) % len;
+
+        // Fast pass: inspect unlocked shards and await poll_ready without holding any lock.
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            let candidate = match self.shards[idx].sender.try_lock() {
+                Ok(guard) => guard.clone(),
+                Err(_) => None,
+            };
+            if let Some(mut pooled) = candidate {
+                if std::future::poll_fn(|cx| pooled.sender.poll_ready(cx))
+                    .await
+                    .is_ok()
+                {
+                    return Ok((idx, pooled));
+                }
+                self.evict_if_same(idx, pooled.id).await;
+            }
+        }
+
+        // Slow pass: serialize connection establishment on the chosen shard only.
+        let shard = &self.shards[start];
+        let _connect_guard = shard.connect_lock.lock().await;
+
+        let existing = shard.sender.lock().await.clone();
+        if let Some(mut pooled) = existing {
+            if std::future::poll_fn(|cx| pooled.sender.poll_ready(cx))
+                .await
+                .is_ok()
+            {
+                return Ok((start, pooled));
+            }
+            self.evict_if_same(start, pooled.id).await;
+        }
+
+        let mut sender = self.connect_sender(sni).await?;
+        std::future::poll_fn(|cx| sender.poll_ready(cx)).await?;
+        let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let pooled = PooledH2Sender { id, sender };
+        *shard.sender.lock().await = Some(pooled.clone());
+        Ok((start, pooled))
     }
 }
 
@@ -162,6 +267,7 @@ pub struct Http3Service {
     cert_store: Arc<CertStore>,
     listen_addr: String,
     h2_target: (String, bool),
+    h2_pool_size: usize,
 }
 
 impl Http3Service {
@@ -171,12 +277,35 @@ impl Http3Service {
         listen_addr: String,
         h2_target: (String, bool),
     ) -> Self {
+        let default_pool_size = config
+            .listen
+            .http3_h2_pool_size
+            .unwrap_or_else(|| {
+                let threads = config
+                    .server
+                    .threads
+                    .unwrap_or_else(|| {
+                        std::thread::available_parallelism()
+                            .map(|n| n.get())
+                            .unwrap_or(1)
+                    })
+                    .max(1);
+                (threads * 2).clamp(4, 16)
+            })
+            .max(1);
+
         Self {
             config,
             cert_store,
             listen_addr,
             h2_target,
+            h2_pool_size: default_pool_size,
         }
+    }
+
+    pub fn with_h2_pool_size(mut self, pool_size: usize) -> Self {
+        self.h2_pool_size = pool_size.max(1);
+        self
     }
 
     fn create_quinn_server_config(
@@ -243,7 +372,7 @@ impl Http3Service {
             .config
             .listen
             .http3_max_concurrent_streams
-            .unwrap_or(256);
+            .unwrap_or(DEFAULT_HTTP3_MAX_CONCURRENT_STREAMS);
 
         transport.receive_window(quinn::VarInt::from_u32(conn_win));
         transport.stream_receive_window(quinn::VarInt::from_u32(stream_win));
@@ -261,8 +390,8 @@ impl BackgroundService for Http3Service {
     async fn start(&self, mut shutdown: ShutdownWatch) {
         info!("Starting HTTP/3 (Quinn) listener on UDP {}", self.listen_addr);
         info!(
-            "HTTP/3 will reverse-proxy requests to HTTP/2 at {} (TLS: {})",
-            self.h2_target.0, self.h2_target.1
+            "HTTP/3 will reverse-proxy requests to HTTP/2 at {} (TLS: {}, pool_shards: {})",
+            self.h2_target.0, self.h2_target.1, self.h2_pool_size
         );
 
         let listen_sock_addr: SocketAddr = match self.listen_addr.parse() {
@@ -307,12 +436,19 @@ impl BackgroundService for Http3Service {
             .listen
             .http3_connection_window_size
             .unwrap_or(H2_CONNECTION_WINDOW_SIZE);
+        let max_streams = self
+            .config
+            .listen
+            .http3_max_concurrent_streams
+            .unwrap_or(DEFAULT_HTTP3_MAX_CONCURRENT_STREAMS) as usize;
 
         let h2_pool = match H2ClientPool::new(
             self.h2_target.0.clone(),
             self.h2_target.1,
             stream_win,
             conn_win,
+            max_streams,
+            self.h2_pool_size,
         ) {
             Ok(pool) => pool,
             Err(e) => {
@@ -351,7 +487,10 @@ impl BackgroundService for Http3Service {
                             match h3_builder.build(h3_quinn::Connection::new(quinn_conn)).await {
                                 Ok(c) => c,
                                 Err(e) => {
-                                    debug!("Failed to initialize HTTP/3 connection from {}: {}", peer_addr, e);
+                                    debug!(
+                                        "Failed to initialize HTTP/3 connection from {}: {}",
+                                        peer_addr, e
+                                    );
                                     return;
                                 }
                             };
@@ -409,7 +548,9 @@ async fn send_h3_error(
         .body(())
     {
         if send_stream.send_response(resp).await.is_ok() {
-            let _ = send_stream.send_data(Bytes::copy_from_slice(message.as_bytes())).await;
+            let _ = send_stream
+                .send_data(Bytes::copy_from_slice(message.as_bytes()))
+                .await;
             let _ = send_stream.finish().await;
         }
     }
@@ -439,6 +580,155 @@ async fn send_h2_data_with_flow_control(
         }
     }
     Ok(())
+}
+
+enum ReqForwardOutcome {
+    HalfClosed,
+    UpstreamWriteClosed,
+    DownstreamAborted,
+}
+
+async fn forward_h3_req_to_h2(
+    h3_recv: &mut h3::server::RequestStream<h3_quinn::RecvStream, Bytes>,
+    h2_send_stream: &mut h2::SendStream<Bytes>,
+    first_chunk: Option<Bytes>,
+    client_addr: SocketAddr,
+) -> ReqForwardOutcome {
+    if let Some(first_bytes) = first_chunk {
+        if let Err(e) = send_h2_data_with_flow_control(h2_send_stream, first_bytes, false).await {
+            debug!(
+                "Error forwarding initial H3 request chunk to local H2 for {}: {}",
+                client_addr, e
+            );
+            return ReqForwardOutcome::UpstreamWriteClosed;
+        }
+    }
+
+    loop {
+        match h3_recv.recv_data().await {
+            Ok(Some(mut buf)) => {
+                let len = buf.remaining();
+                if len > 0 {
+                    let chunk = buf.copy_to_bytes(len);
+                    if let Err(e) =
+                        send_h2_data_with_flow_control(h2_send_stream, chunk, false).await
+                    {
+                        debug!(
+                            "Local H2 send closed while streaming H3 body for {}: {}",
+                            client_addr, e
+                        );
+                        return ReqForwardOutcome::UpstreamWriteClosed;
+                    }
+                }
+            }
+            Ok(None) => match h3_recv.recv_trailers().await {
+                Ok(Some(trailers)) if !trailers.is_empty() => {
+                    let _ = h2_send_stream.send_trailers(trailers);
+                    return ReqForwardOutcome::HalfClosed;
+                }
+                Ok(_) => {
+                    let _ = h2_send_stream.send_data(Bytes::new(), true);
+                    return ReqForwardOutcome::HalfClosed;
+                }
+                Err(e) => {
+                    debug!("Error reading H3 request trailers from {}: {}", client_addr, e);
+                    h2_send_stream.send_reset(h2::Reason::CANCEL);
+                    return ReqForwardOutcome::DownstreamAborted;
+                }
+            },
+            Err(e) => {
+                debug!("Error streaming H3 request body from {}: {}", client_addr, e);
+                h2_send_stream.send_reset(h2::Reason::CANCEL);
+                return ReqForwardOutcome::DownstreamAborted;
+            }
+        }
+    }
+}
+
+async fn forward_h2_resp_to_h3(
+    response_fut: h2::client::ResponseFuture,
+    h3_send: &mut h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
+    client_addr: SocketAddr,
+) -> bool {
+    let (head, mut recv_body) = match response_fut.await {
+        Ok(r) => r.into_parts(),
+        Err(e) => {
+            error!("Error receiving response from local HTTP/2: {}", e);
+            send_h3_error(
+                h3_send,
+                502,
+                "Bad Gateway: error receiving response from local HTTP/2",
+            )
+            .await;
+            return false;
+        }
+    };
+
+    let mut resp_builder = http::Response::builder().status(head.status);
+    for (name, val) in head.headers.iter() {
+        let n_str = name.as_str();
+        if n_str.eq_ignore_ascii_case("connection")
+            || n_str.eq_ignore_ascii_case("keep-alive")
+            || n_str.eq_ignore_ascii_case("transfer-encoding")
+        {
+            continue;
+        }
+        resp_builder = resp_builder.header(name, val);
+    }
+
+    let h3_response = match resp_builder.body(()) {
+        Ok(r) => r,
+        Err(e) => {
+            error!("Failed to build HTTP/3 response header: {}", e);
+            h3_send.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+            return false;
+        }
+    };
+
+    if let Err(e) = h3_send.send_response(h3_response).await {
+        debug!("Failed to send HTTP/3 response headers to {}: {}", client_addr, e);
+        return false;
+    }
+
+    while let Some(chunk_res) = recv_body.data().await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                error!("Error reading response body chunk from HTTP/2: {}", e);
+                h3_send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                return false;
+            }
+        };
+
+        let _ = recv_body.flow_control().release_capacity(chunk.len());
+        if !chunk.is_empty() {
+            if let Err(e) = h3_send.send_data(chunk).await {
+                debug!("Failed to send HTTP/3 response body to {}: {}", client_addr, e);
+                return false;
+            }
+        }
+    }
+
+    match recv_body.trailers().await {
+        Ok(Some(trailers)) if !trailers.is_empty() => {
+            if let Err(e) = h3_send.send_trailers(trailers).await {
+                debug!("Failed to send HTTP/3 trailers to {}: {}", client_addr, e);
+                return false;
+            }
+        }
+        Ok(_) => {}
+        Err(e) => {
+            debug!("Error reading HTTP/2 response trailers for {}: {}", client_addr, e);
+            h3_send.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+            return false;
+        }
+    }
+
+    if let Err(e) = h3_send.finish().await {
+        trace!("Failed to finish HTTP/3 stream for {}: {}", client_addr, e);
+        return false;
+    }
+    true
 }
 
 async fn handle_h3_stream(
@@ -504,7 +794,10 @@ async fn handle_h3_stream(
     let mut req_builder = http::Request::builder().method(method).uri(target_uri);
 
     let mut has_host = false;
+    let mut has_te = false;
+    let mut is_grpc_content = false;
     let mut existing_xff: Option<String> = None;
+    let mut existing_via: Option<String> = None;
 
     for (name, val) in parts.headers.iter() {
         let n_str = name.as_str();
@@ -515,6 +808,10 @@ async fn handle_h3_stream(
             || n_str.eq_ignore_ascii_case("keep-alive")
             || n_str.eq_ignore_ascii_case("transfer-encoding")
             || n_str.eq_ignore_ascii_case("upgrade")
+            || n_str.eq_ignore_ascii_case("x-real-ip")
+            || n_str.eq_ignore_ascii_case("x-forwarded-proto")
+            || n_str.eq_ignore_ascii_case("x-forwarded-port")
+            || n_str.eq_ignore_ascii_case("x-forwarded-host")
         {
             continue;
         }
@@ -524,8 +821,20 @@ async fn handle_h3_stream(
             }
             continue;
         }
+        if n_str.eq_ignore_ascii_case("via") {
+            if let Ok(v_str) = val.to_str() {
+                existing_via = Some(v_str.to_string());
+            }
+            continue;
+        }
         if n_str.eq_ignore_ascii_case("host") {
             has_host = true;
+        } else if n_str.eq_ignore_ascii_case("te") {
+            has_te = true;
+        } else if n_str.eq_ignore_ascii_case("content-type") {
+            if let Ok(v_str) = val.to_str() {
+                is_grpc_content = v_str.starts_with("application/grpc");
+            }
         }
         req_builder = req_builder.header(name, val);
     }
@@ -533,11 +842,18 @@ async fn handle_h3_stream(
     if !has_host {
         req_builder = req_builder.header("host", &authority);
     }
+    if is_grpc_content && !has_te {
+        req_builder = req_builder.header("te", "trailers");
+    }
 
     let client_ip_str = client_addr.ip().to_string();
     let new_xff = match existing_xff {
         Some(xff) => format!("{}, {}", xff, client_ip_str),
         None => client_ip_str.clone(),
+    };
+    let new_via = match existing_via {
+        Some(via) => format!("{}, HTTP/3 raddy", via),
+        None => "HTTP/3 raddy".to_string(),
     };
 
     req_builder = req_builder
@@ -546,7 +862,7 @@ async fn handle_h3_stream(
         .header("x-forwarded-proto", "https")
         .header("x-forwarded-port", h3_listen_port.to_string())
         .header("x-forwarded-host", &authority)
-        .header("via", "HTTP/3 raddy");
+        .header("via", new_via);
 
     let h2_request = match req_builder.body(()) {
         Ok(r) => r,
@@ -584,144 +900,114 @@ async fn handle_h3_stream(
     };
 
     let sni_host = authority.split(':').next().unwrap_or("localhost");
-    let mut sender = match h2_pool.get_sender(sni_host).await {
-        Ok(s) => s,
-        Err(e) => {
-            error!("Failed to connect to local HTTP/2 listener: {}", e);
-            send_h3_error(
-                &mut h3_send,
-                502,
-                "Bad Gateway: unable to connect to local HTTP/2 listener",
-            )
-            .await;
-            return;
-        }
-    };
-
     let is_body_empty = is_typically_bodyless && first_chunk.is_none();
-    let (response_fut, mut h2_send_stream) = match sender.send_request(h2_request, is_body_empty) {
-        Ok(res) => res,
-        Err(e) => {
-            error!("Failed to send request to local HTTP/2: {}", e);
-            send_h3_error(
-                &mut h3_send,
-                502,
-                "Bad Gateway: error sending request to local HTTP/2",
-            )
-            .await;
-            return;
-        }
-    };
 
-    if !is_body_empty {
-        tokio::spawn(async move {
-            if let Some(first_bytes) = first_chunk {
-                if let Err(e) =
-                    send_h2_data_with_flow_control(&mut h2_send_stream, first_bytes, false).await
-                {
-                    debug!("Error forwarding initial request body chunk to local H2: {}", e);
-                    return;
-                }
-            }
-            loop {
-                match h3_recv.recv_data().await {
-                    Ok(Some(mut buf)) => {
-                        let len = buf.remaining();
-                        if len > 0 {
-                            let chunk = buf.copy_to_bytes(len);
-                            if let Err(e) = send_h2_data_with_flow_control(
-                                &mut h2_send_stream,
-                                chunk,
-                                false,
-                            )
-                            .await
-                            {
-                                debug!("Error forwarding request body chunk to local H2: {}", e);
-                                return;
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        if let Ok(Some(trailers)) = h3_recv.recv_trailers().await {
-                            let _ = h2_send_stream.send_trailers(trailers);
-                        } else {
-                            let _ = h2_send_stream.send_data(Bytes::new(), true);
-                        }
-                        break;
-                    }
-                    Err(e) => {
-                        debug!("Error streaming H3 request body: {}", e);
-                        break;
-                    }
-                }
-            }
-        });
-    }
-
-    let (head, mut recv_body) = match response_fut.await {
-        Ok(r) => r.into_parts(),
-        Err(e) => {
-            error!("Error receiving response from local HTTP/2: {}", e);
-            send_h3_error(
-                &mut h3_send,
-                502,
-                "Bad Gateway: error receiving response from local HTTP/2",
-            )
-            .await;
-            return;
-        }
-    };
-
-    let mut resp_builder = http::Response::builder().status(head.status);
-    for (name, val) in head.headers.iter() {
-        let n_str = name.as_str();
-        if n_str.eq_ignore_ascii_case("connection")
-            || n_str.eq_ignore_ascii_case("keep-alive")
-            || n_str.eq_ignore_ascii_case("transfer-encoding")
-        {
-            continue;
-        }
-        resp_builder = resp_builder.header(name, val);
-    }
-
-    let h3_response = match resp_builder.body(()) {
-        Ok(r) => r,
-        Err(e) => {
-            error!("Failed to build HTTP/3 response header: {}", e);
-            return;
-        }
-    };
-
-    if let Err(e) = h3_send.send_response(h3_response).await {
-        debug!("Failed to send HTTP/3 response headers to {}: {}", client_addr, e);
-        return;
-    }
-
-    while let Some(chunk_res) = recv_body.data().await {
-        let chunk = match chunk_res {
-            Ok(c) => c,
+    let (response_fut, mut h2_send_stream) = {
+        let (shard_idx, mut pooled) = match h2_pool.acquire_sender(sni_host).await {
+            Ok(pair) => pair,
             Err(e) => {
-                error!("Error reading response body chunk from HTTP/2: {}", e);
-                break;
+                error!("Failed to connect to local HTTP/2 listener: {}", e);
+                send_h3_error(
+                    &mut h3_send,
+                    502,
+                    "Bad Gateway: unable to connect to local HTTP/2 listener",
+                )
+                .await;
+                return;
             }
         };
 
-        let _ = recv_body.flow_control().release_capacity(chunk.len());
-        if !chunk.is_empty() {
-            if let Err(e) = h3_send.send_data(chunk).await {
-                debug!("Failed to send HTTP/3 response body to {}: {}", client_addr, e);
-                return;
+        let retry_req = h2_request.clone();
+        match pooled.sender.send_request(h2_request, is_body_empty) {
+            Ok(res) => res,
+            Err(first_err) => {
+                h2_pool.evict_if_same(shard_idx, pooled.id).await;
+                let (retry_idx, mut retry_pooled) = match h2_pool.acquire_sender(sni_host).await {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        error!(
+                            "Failed to reconnect to local HTTP/2 listener after '{}': {}",
+                            first_err, e
+                        );
+                        send_h3_error(
+                            &mut h3_send,
+                            502,
+                            "Bad Gateway: unable to connect to local HTTP/2 listener",
+                        )
+                        .await;
+                        return;
+                    }
+                };
+                match retry_pooled.sender.send_request(retry_req, is_body_empty) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        h2_pool.evict_if_same(retry_idx, retry_pooled.id).await;
+                        error!("Failed to send request to local HTTP/2: {}", e);
+                        send_h3_error(
+                            &mut h3_send,
+                            502,
+                            "Bad Gateway: error sending request to local HTTP/2",
+                        )
+                        .await;
+                        return;
+                    }
+                }
             }
         }
+    };
+
+    if is_body_empty {
+        forward_h2_resp_to_h3(response_fut, &mut h3_send, client_addr).await;
+        return;
     }
 
-    if let Ok(Some(trailers)) = recv_body.trailers().await {
-        if !trailers.is_empty() {
-            let _ = h3_send.send_trailers(trailers).await;
+    let cancel_upload = Notify::new();
+    let cancel_resp = Notify::new();
+    let resp_clean = std::sync::atomic::AtomicBool::new(false);
+
+    let req_fut = async {
+        tokio::select! {
+            biased;
+            _ = cancel_upload.notified() => {
+                if resp_clean.load(Ordering::Acquire) {
+                    h2_send_stream.send_reset(h2::Reason::NO_ERROR);
+                    h3_recv.stop_sending(h3::error::Code::H3_NO_ERROR);
+                } else {
+                    h2_send_stream.send_reset(h2::Reason::CANCEL);
+                    h3_recv.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+                }
+            }
+            outcome = forward_h3_req_to_h2(
+                &mut h3_recv,
+                &mut h2_send_stream,
+                first_chunk,
+                client_addr,
+            ) => {
+                match outcome {
+                    ReqForwardOutcome::HalfClosed => {}
+                    ReqForwardOutcome::UpstreamWriteClosed => {
+                        h3_recv.stop_sending(h3::error::Code::H3_NO_ERROR);
+                    }
+                    ReqForwardOutcome::DownstreamAborted => {
+                        cancel_resp.notify_one();
+                    }
+                }
+            }
         }
-    }
+    };
 
-    if let Err(e) = h3_send.finish().await {
-        trace!("Failed to finish HTTP/3 stream for {}: {}", client_addr, e);
-    }
+    let resp_fut = async {
+        tokio::select! {
+            biased;
+            _ = cancel_resp.notified() => {
+                h3_send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+            }
+            clean = forward_h2_resp_to_h3(response_fut, &mut h3_send, client_addr) => {
+                resp_clean.store(clean, Ordering::Release);
+                cancel_upload.notify_one();
+            }
+        }
+    };
+
+    tokio::join!(req_fut, resp_fut);
 }

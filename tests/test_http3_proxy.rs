@@ -560,3 +560,201 @@ routes:
     drop(shutdown_tx);
     let _ = service_handle.await;
 }
+
+#[tokio::test]
+async fn test_http3_full_duplex_bidi_streaming_and_grpc_trailers() {
+    let _ = env_logger::builder().is_test(true).try_init();
+
+    let key_pair = KeyPair::generate().unwrap();
+    let params = CertificateParams::new(vec!["grpc.example.com".to_string()]).unwrap();
+    let cert = params.self_signed(&key_pair).unwrap();
+    let cert_pem = cert.pem();
+    let key_pem = key_pair.serialize_pem();
+
+    let h2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h2_addr = h2_listener.local_addr().unwrap();
+
+    let aborted_seen = Arc::new(Notify::new());
+    let aborted_seen_clone = aborted_seen.clone();
+    let saw_te_trailers = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_te_clone = saw_te_trailers.clone();
+
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = h2_listener.accept().await {
+            let aborted_seen = aborted_seen_clone.clone();
+            let saw_te = saw_te_clone.clone();
+            tokio::spawn(async move {
+                if let Ok(mut connection) = h2::server::handshake(socket).await {
+                    while let Some(Ok((request, mut respond))) = connection.accept().await {
+                        let aborted_seen = aborted_seen.clone();
+                        let saw_te = saw_te.clone();
+                        tokio::spawn(async move {
+                            let te_ok = request
+                                .headers()
+                                .get("te")
+                                .and_then(|v| v.to_str().ok())
+                                .is_some_and(|v| v.eq_ignore_ascii_case("trailers"));
+                            if te_ok {
+                                saw_te.store(true, std::sync::atomic::Ordering::Release);
+                            }
+
+                            let resp = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .unwrap();
+                            let mut send = respond.send_response(resp, false).unwrap();
+                            let mut recv = request.into_body();
+
+                            while let Some(item) = recv.data().await {
+                                match item {
+                                    Ok(chunk) => {
+                                        let _ = recv.flow_control().release_capacity(chunk.len());
+                                        if send.send_data(chunk, false).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        aborted_seen.notify_waiters();
+                                        return;
+                                    }
+                                }
+                            }
+
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", "0".parse().unwrap());
+                            trailers.insert("grpc-message", "ok".parse().unwrap());
+                            let _ = send.send_trailers(trailers);
+                        });
+                    }
+                }
+            });
+        }
+    });
+
+    let cert_store = Arc::new(raddy::acme::CertStore::new());
+    cert_store.store_for_domains(
+        &["grpc.example.com".to_string()],
+        raddy::acme::CertKeyPair {
+            cert_pem: cert_pem.clone(),
+            key_pem,
+            expires_at: chrono::Utc::now() + chrono::Duration::days(1),
+        },
+    );
+
+    let yaml = format!(
+        r#"
+listen:
+  address: "127.0.0.1"
+  https_port: 8443
+  http3_port: 0
+  h2_target_addr: "http://{h2_addr}"
+  tls:
+    - domains: ["grpc.example.com"]
+      source:
+        type: file
+        cert_path: "none"
+        key_path: "none"
+routes:
+  - host: "grpc.example.com"
+    upstream:
+      url: "http://{h2_addr}"
+      protocol: grpc
+"#
+    );
+
+    let config: Arc<raddy::config::Config> = Arc::new(serde_yaml::from_str(&yaml).unwrap());
+    let h2_target = config.h2_target().unwrap();
+
+    let h3_udp_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let h3_addr = h3_udp_socket.local_addr().unwrap();
+    drop(h3_udp_socket);
+
+    let h3_service = raddy::http3::Http3Service::new(config, cert_store, h3_addr.to_string(), h2_target)
+        .with_h2_pool_size(4);
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let service_handle = tokio::spawn(async move {
+        use pingora::services::background::BackgroundService;
+        h3_service.start(shutdown_rx).await;
+    });
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let client_ep = create_quinn_client_endpoint(&cert_pem);
+    let conn = client_ep
+        .connect(h3_addr, "grpc.example.com")
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut driver, mut send_req) = h3::client::new(h3_quinn::Connection::new(conn))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+
+    // 1. Full-duplex bidi stream: exchange 2 frames while request is STILL open, then check trailers
+    let req = http::Request::builder()
+        .method("POST")
+        .uri("https://grpc.example.com/_rog/stream")
+        .header("content-type", "application/grpc")
+        .body(())
+        .unwrap();
+    let req_stream = send_req.send_request(req).await.unwrap();
+    let (mut c_send, mut c_recv) = req_stream.split();
+
+    c_send.send_data(Bytes::from("frame-1")).await.unwrap();
+    let resp = c_recv.recv_response().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+
+    let mut got1 = Vec::new();
+    while got1.len() < 7 {
+        let mut chunk = c_recv.recv_data().await.unwrap().unwrap();
+        got1.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+    }
+    assert_eq!(&got1, b"frame-1");
+
+    // Request stream is STILL open! Send second frame concurrently
+    c_send.send_data(Bytes::from("frame-2")).await.unwrap();
+    let mut got2 = Vec::new();
+    while got2.len() < 7 {
+        let mut chunk = c_recv.recv_data().await.unwrap().unwrap();
+        got2.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+    }
+    assert_eq!(&got2, b"frame-2");
+
+    c_send.finish().await.unwrap();
+    assert!(c_recv.recv_data().await.unwrap().is_none());
+    let trailers = c_recv.recv_trailers().await.unwrap().expect("expected trailers");
+    assert_eq!(
+        trailers.get("grpc-status").and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+    assert_eq!(
+        trailers.get("grpc-message").and_then(|v| v.to_str().ok()),
+        Some("ok")
+    );
+    assert!(saw_te_trailers.load(std::sync::atomic::Ordering::Acquire));
+
+    // 2. Client-side cancellation mid-stream propagates reset promptly to upstream H2
+    let req2 = http::Request::builder()
+        .method("POST")
+        .uri("https://grpc.example.com/_rog/stream")
+        .header("content-type", "application/grpc")
+        .body(())
+        .unwrap();
+    let req_stream2 = send_req.send_request(req2).await.unwrap();
+    let (mut c_send2, mut c_recv2) = req_stream2.split();
+    c_send2.send_data(Bytes::from("open")).await.unwrap();
+    let _ = c_recv2.recv_response().await.unwrap();
+    c_send2.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+    c_recv2.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+
+    tokio::time::timeout(Duration::from_secs(2), aborted_seen.notified())
+        .await
+        .expect("upstream H2 stream should observe cancellation promptly");
+
+    drop(shutdown_tx);
+    let _ = service_handle.await;
+}

@@ -12,6 +12,10 @@ use url::Url;
 use crate::acme::ChallengeStore;
 use crate::config::{CompiledHeaderValue, Config, Protocol, RouteConfig};
 
+const DEFAULT_UPSTREAM_MAX_H2_STREAMS: usize = 16;
+const DEFAULT_UPSTREAM_H2_STREAM_WINDOW: u32 = 8 * 1024 * 1024;
+const DEFAULT_UPSTREAM_H2_CONN_WINDOW: u32 = 32 * 1024 * 1024;
+
 /// Stack-allocated host slice buffer to avoid heap `Vec` allocation on common requests.
 enum RequestHosts<'a> {
     Inline { buf: [&'a str; 4], len: usize },
@@ -83,6 +87,18 @@ impl ProxyService {
             is_tls,
             challenge_store,
             alt_svc_header,
+        }
+    }
+
+    /// Create an internal loopback proxy service dedicated to HTTP/3 -> H2c forwarding.
+    /// Treats traffic as already-TLS (`is_tls = true`) to bypass HTTPS redirects while
+    /// omitting redundant `Alt-Svc` headers on HTTP/3 responses.
+    pub fn new_internal_h3(config: Arc<Config>, challenge_store: Arc<ChallengeStore>) -> Self {
+        Self {
+            config,
+            is_tls: true,
+            challenge_store,
+            alt_svc_header: None,
         }
     }
 
@@ -453,6 +469,27 @@ impl ProxyHttp for ProxyService {
 
         if is_http2_upstream {
             peer.options.alpn = pingora::protocols::ALPN::H2;
+            peer.options.max_h2_streams = route
+                .upstream
+                .max_h2_streams
+                .unwrap_or(DEFAULT_UPSTREAM_MAX_H2_STREAMS)
+                .max(1);
+            peer.options.h2_stream_window_size = Some(
+                route
+                    .upstream
+                    .h2_stream_window_size
+                    .unwrap_or(DEFAULT_UPSTREAM_H2_STREAM_WINDOW),
+            );
+            peer.options.h2_connection_window_size = Some(
+                route
+                    .upstream
+                    .h2_connection_window_size
+                    .unwrap_or(DEFAULT_UPSTREAM_H2_CONN_WINDOW),
+            );
+            peer.options.h2_ping_interval = timeouts
+                .upstream_h2_ping_interval_secs
+                .filter(|&s| s > 0)
+                .map(Duration::from_secs);
         }
 
         Ok(Box::new(peer))
@@ -674,6 +711,15 @@ impl ProxyHttp for ProxyService {
 
         if ctx.is_http2_upstream {
             debug!("HTTP/2 upstream request, preserving protocol-specific headers");
+            let is_grpc_content = session
+                .req_header()
+                .headers
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("application/grpc"));
+            if is_grpc_content && !upstream_request.headers.contains_key("te") {
+                let _ = upstream_request.insert_header("te", "trailers");
+            }
         }
 
         // Add X-Forwarded-For and X-Real-IP headers without allocating an intermediate String
@@ -789,6 +835,9 @@ mod tests {
             upstream: UpstreamConfig {
                 url: "http://localhost".to_string(),
                 protocol: Protocol::Http,
+                max_h2_streams: None,
+                h2_stream_window_size: None,
+                h2_connection_window_size: None,
             },
             headers: Default::default(),
             hide_headers: Default::default(),

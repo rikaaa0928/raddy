@@ -63,6 +63,9 @@ pub struct TimeoutConfig {
     /// Upstream idle timeout for non-local upstream hosts.
     #[serde(default = "default_remote_upstream_idle_secs")]
     pub remote_upstream_idle_secs: Option<u64>,
+    /// HTTP/2 PING keep-alive interval in seconds for upstream H2/gRPC connections (defaults to 30s; null/0 disables).
+    #[serde(default = "default_upstream_h2_ping_interval_secs")]
+    pub upstream_h2_ping_interval_secs: Option<u64>,
     /// HTTP/3 (QUIC) max idle timeout in seconds (defaults to 90s).
     #[serde(
         default = "default_http3_max_idle_timeout_secs",
@@ -90,6 +93,7 @@ impl Default for TimeoutConfig {
             upstream_write_secs: None,
             local_upstream_idle_secs: default_local_upstream_idle_secs(),
             remote_upstream_idle_secs: default_remote_upstream_idle_secs(),
+            upstream_h2_ping_interval_secs: default_upstream_h2_ping_interval_secs(),
             http3_max_idle_timeout_secs: default_http3_max_idle_timeout_secs(),
             http3_keep_alive: default_http3_keep_alive(),
             http3_keep_alive_interval_secs: default_http3_keep_alive_interval_secs(),
@@ -119,21 +123,24 @@ pub struct ListenConfig {
     pub http3: Option<bool>,
     /// HTTP/3 UDP listen port (defaults to https_port if not specified)
     pub http3_port: Option<u16>,
-    /// HTTP/2 TCP upstream target for HTTP/3 reverse proxy (e.g. "127.0.0.1:8443")
-    /// Defaults to 127.0.0.1:{https_port} (via TLS) or 127.0.0.1:{http_port} (cleartext h2c)
+    /// HTTP/2 TCP upstream target for HTTP/3 reverse proxy (e.g. "http://127.0.0.1:8080")
+    /// Defaults to 127.0.0.1:{http_port} (cleartext h2c) when available, or an internal loopback h2c listener
     pub h2_target_addr: Option<String>,
     /// HTTP/3 QUIC congestion control algorithm ("bbr" default, or "cubic")
     #[serde(default)]
     pub http3_congestion_control: Option<String>,
-    /// HTTP/3 maximum concurrent streams per QUIC connection (defaults to 256)
+    /// HTTP/3 maximum concurrent streams per QUIC connection (defaults to 512)
     #[serde(default)]
     pub http3_max_concurrent_streams: Option<u32>,
     /// HTTP/3 initial per-stream receive window in bytes (defaults to 8 MiB)
     #[serde(default)]
     pub http3_stream_window_size: Option<u32>,
-    /// HTTP/3 connection-level receive/send window in bytes (defaults to 16 MiB)
+    /// HTTP/3 connection-level receive/send window in bytes (defaults to 32 MiB)
     #[serde(default)]
     pub http3_connection_window_size: Option<u32>,
+    /// Number of sharded local H2 connections for HTTP/3 -> H2 forwarding (defaults to (threads * 2).clamp(4, 16))
+    #[serde(default)]
+    pub http3_h2_pool_size: Option<usize>,
 }
 
 fn default_acme_directory() -> String {
@@ -166,6 +173,10 @@ fn default_local_upstream_idle_secs() -> Option<u64> {
 
 fn default_remote_upstream_idle_secs() -> Option<u64> {
     Some(15)
+}
+
+fn default_upstream_h2_ping_interval_secs() -> Option<u64> {
+    Some(30)
 }
 
 fn default_http3_max_idle_timeout_secs() -> Option<u64> {
@@ -500,6 +511,15 @@ pub struct UpstreamConfig {
     pub url: String,
     /// Protocol type
     pub protocol: Protocol,
+    /// Maximum concurrent HTTP/2 streams per upstream connection (defaults to 16 for H2/gRPC upstreams)
+    #[serde(default)]
+    pub max_h2_streams: Option<usize>,
+    /// Initial per-stream HTTP/2 receive window size in bytes for upstream connections (defaults to 8 MiB)
+    #[serde(default)]
+    pub h2_stream_window_size: Option<u32>,
+    /// Initial connection-level HTTP/2 receive window size in bytes for upstream connections (defaults to 32 MiB)
+    #[serde(default)]
+    pub h2_connection_window_size: Option<u32>,
 }
 
 /// Supported upstream protocols
@@ -645,7 +665,12 @@ impl Config {
             .map(|port| format!("{}:{}", self.listen.address, port))
     }
 
-    /// Get the HTTP/2 target address and whether it uses TLS: (target_addr, is_tls)
+    /// Get the HTTP/2 target address and whether it uses TLS: (target_addr, is_tls).
+    ///
+    /// Prefers explicit `h2_target_addr` if configured, otherwise reuses local `http_port`
+    /// as cleartext `h2c` over loopback (avoiding double TLS). Returns `None` when no
+    /// loopback `http_port` is configured so the server can bind an internal loopback-only
+    /// `h2c` listener for HTTP/3.
     pub fn h2_target(&self) -> Option<(String, bool)> {
         if let Some(target) = &self.listen.h2_target_addr {
             let is_tls = target.starts_with("https://")
@@ -659,14 +684,16 @@ impl Config {
             return Some((clean.to_string(), is_tls));
         }
 
-        // Default to local https_port (with TLS)
-        if let Some(port) = self.listen.https_port {
-            return Some((format!("127.0.0.1:{}", port), true));
-        }
-
-        // Or fallback to local http_port (with h2c)
+        // Prefer cleartext h2c via local http_port on loopback to avoid double TLS
         if let Some(port) = self.listen.http_port.or(self.listen.port) {
-            return Some((format!("127.0.0.1:{}", port), false));
+            let loopback_host = match self.listen.address.as_str() {
+                "0.0.0.0" | "127.0.0.1" => Some("127.0.0.1"),
+                "::" | "::1" => Some("[::1]"),
+                _ => None,
+            };
+            if let Some(host) = loopback_host {
+                return Some((format!("{}:{}", host, port), false));
+            }
         }
 
         None
@@ -800,6 +827,9 @@ upstream:
             upstream: UpstreamConfig {
                 url: "u1".to_string(),
                 protocol: Protocol::Http,
+                max_h2_streams: None,
+                h2_stream_window_size: None,
+                h2_connection_window_size: None,
             },
             headers: Default::default(),
             hide_headers: Default::default(),
@@ -830,6 +860,7 @@ upstream:
                 http3_max_concurrent_streams: None,
                 http3_stream_window_size: None,
                 http3_connection_window_size: None,
+                http3_h2_pool_size: None,
             },
             timeouts: TimeoutConfig::default(),
             server: ServerRuntimeConfig::default(),
@@ -1103,6 +1134,7 @@ routes:
         assert_eq!(config.timeouts.upstream_write_secs, None);
         assert_eq!(config.timeouts.local_upstream_idle_secs, Some(5));
         assert_eq!(config.timeouts.remote_upstream_idle_secs, Some(15));
+        assert_eq!(config.timeouts.upstream_h2_ping_interval_secs, Some(30));
         assert_eq!(config.timeouts.http3_max_idle_timeout_secs, Some(90));
         assert!(!config.timeouts.http3_keep_alive);
         assert_eq!(config.timeouts.effective_http3_keep_alive_interval_secs(), None);
@@ -1162,7 +1194,36 @@ routes:
         assert!(config1.is_http3_enabled());
         assert_eq!(config1.http3_port(), Some(8443));
         assert_eq!(config1.http3_addr(), Some("0.0.0.0:8443".to_string()));
-        assert_eq!(config1.h2_target(), Some(("127.0.0.1:8443".to_string(), true)));
+        // Without http_port or h2_target_addr, main() binds an internal loopback h2c listener
+        assert_eq!(config1.h2_target(), None);
+
+        // When http_port is configured on wildcard/loopback, h2_target() prefers cleartext h2c
+        let yaml1b = r#"
+listen:
+  address: "0.0.0.0"
+  http_port: 8080
+  https_port: 8443
+  tls:
+    - domains: ["example.com"]
+      source:
+        type: file
+        cert_path: "cert.pem"
+        key_path: "key.pem"
+routes:
+  - host: "example.com"
+    upstream:
+      url: "http://127.0.0.1:8080"
+      protocol: grpc
+      max_h2_streams: 32
+      h2_connection_window_size: 67108864
+"#;
+        let config1b: Config = serde_yaml::from_str(yaml1b).unwrap();
+        assert_eq!(config1b.h2_target(), Some(("127.0.0.1:8080".to_string(), false)));
+        assert_eq!(config1b.routes[0].upstream.max_h2_streams, Some(32));
+        assert_eq!(
+            config1b.routes[0].upstream.h2_connection_window_size,
+            Some(67_108_864)
+        );
 
         // Explicitly disabled
         let yaml2 = r#"
