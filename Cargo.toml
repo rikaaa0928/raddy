@@ -1,6 +1,6 @@
 [package]
 name = "raddy"
-version = "0.1.12"
+version = "0.1.13"
 edition = "2021"
 license = "MIT"
 
@@ -40,7 +40,7 @@ time = "0.3.51"
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = { version = "0.1.52", default-features = false, features = ["override"] }
 
-[target.'cfg(not(target_env = "musl"))'.dependencies]
+[target.'cfg(all(not(target_env = "musl"), not(all(target_os = "linux", target_env = "gnu"))))'.dependencies]
 mimalloc = { version = "0.1.52", default-features = false }
 
 [patch.crates-io]

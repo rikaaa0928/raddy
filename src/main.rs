@@ -1,9 +1,11 @@
 use log::{error, info, warn};
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 use mimalloc::MiMalloc;
 use pingora::prelude::*;
 use pingora::server::configuration::ServerConf;
 use std::sync::Arc;
 
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
