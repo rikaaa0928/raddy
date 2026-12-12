@@ -889,6 +889,7 @@ mod tests {
 
     #[test]
     fn acme_account_builder_does_not_panic_and_needs_cert_on_new_domain() {
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         assert!(Account::builder().is_ok());
 

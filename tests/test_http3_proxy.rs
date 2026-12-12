@@ -17,6 +17,7 @@ fn create_quinn_client_endpoint(cert_pem: &str) -> quinn::Endpoint {
         roots.add(cert).unwrap();
     }
 
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut client_crypto = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])

@@ -35,7 +35,8 @@ fn main() {
     // Initialize logging
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
-    // Ensure rustls uses ring as the process-level CryptoProvider
+    // Ensure rustls uses ring as the process-level CryptoProvider (avoids aws-lc-sys / boring-sys symbol conflicts)
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Determine configuration path

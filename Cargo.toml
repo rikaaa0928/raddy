@@ -5,45 +5,41 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
-async-trait = "0.1.89"
-env_logger = "0.11.11"
-http = "1.4.2"
-log = "0.4.33"
-pingora = { version = "0.8.1", default-features = false, features = ["proxy", "boringssl"] }
-serde = { version = "1.0.228", features = ["derive"] }
+async-trait = "0.1.92"
+env_logger = "0.11.13"
+http = "1.6.0"
+log = "0.4.35"
+pingora = { version = "0.9.1", default-features = false, features = ["proxy", "boringssl"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_yaml = "0.9.34"
-tokio = { version = "1.52.3", default-features = false, features = ["macros", "sync", "time", "net", "io-util", "rt"] }
-url = "2.5.8"
-regex = "1.12.4"
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
-h3 = "0.0.8"
-h3-quinn = "0.0.10"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pemfile = "2"
-rustls-pki-types = "1"
-boring = "4.22"
-tokio-boring = "4.22"
-h2 = "0.4"
-bytes = "1.10"
+tokio = { version = "1.54.2", default-features = false, features = ["macros", "sync", "time", "net", "io-util", "rt"] }
+url = "2.5.9"
+regex = "1.13.2"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2.2.0"
+rustls-pki-types = "1.16.0"
+boring = "5.6.1"
+tokio-boring = "5.6.1"
+h2 = "0.4.21"
+bytes = "1.12.2"
 
 
 # ACME certificate management
-instant-acme = { version = "0.8.5", default-features = false, features = ["ring", "hyper-rustls"] }
-arc-swap = "1.9.2"
-rcgen = { version = "0.14.8", features = ["pem"] }
+instant-acme = { version = "0.8.6", default-features = false, features = ["ring", "hyper-rustls"] }
+arc-swap = "1.9.5"
+rcgen = { version = "0.14.12", features = ["pem"] }
 x509-parser = "0.18.1"
-pem = "3.0.6"
-chrono = { version = "0.4.45", features = ["serde"] }
-serde_json = "1.0.150"
-time = "0.3.51"
+pem = "4.0.0"
+chrono = { version = "0.4.46", features = ["serde"] }
+serde_json = "1.0.157"
+time = "0.3.55"
 
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = { version = "0.1.52", default-features = false, features = ["override"] }
 
 [target.'cfg(all(not(target_env = "musl"), not(all(target_os = "linux", target_env = "gnu"))))'.dependencies]
 mimalloc = { version = "0.1.52", default-features = false }
-
-[patch.crates-io]
-h3 = { git = "https://github.com/hyperium/h3.git", rev = "14a14224242862de31e780a7907fe8839b893fd6" }
-h3-quinn = { git = "https://github.com/hyperium/h3.git", rev = "14a14224242862de31e780a7907fe8839b893fd6" }
 

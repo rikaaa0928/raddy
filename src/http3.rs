@@ -182,6 +182,8 @@ impl Http3Service {
     fn create_quinn_server_config(
         &self,
     ) -> Result<quinn::ServerConfig, Box<dyn std::error::Error + Send + Sync>> {
+        // Keep rustls on ring to avoid aws-lc-sys symbol conflicts with BoringSSL (boring-sys)
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?
