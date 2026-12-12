@@ -4,12 +4,59 @@ use pingora::http::RequestHeader;
 use pingora::prelude::*;
 use pingora::proxy::{ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
+use std::ops::Deref;
 use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
 
 use crate::acme::ChallengeStore;
-use crate::config::{Config, Protocol, RouteConfig};
+use crate::config::{CompiledHeaderValue, Config, Protocol, RouteConfig};
+
+/// Stack-allocated host slice buffer to avoid heap `Vec` allocation on common requests.
+enum RequestHosts<'a> {
+    Inline { buf: [&'a str; 4], len: usize },
+    Heap(Vec<&'a str>),
+}
+
+impl<'a> RequestHosts<'a> {
+    #[inline]
+    fn new() -> Self {
+        Self::Inline {
+            buf: [""; 4],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, host: &'a str) {
+        match self {
+            Self::Inline { buf, len } => {
+                if *len < buf.len() {
+                    buf[*len] = host;
+                    *len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(8);
+                    vec.extend_from_slice(&buf[..*len]);
+                    vec.push(host);
+                    *self = Self::Heap(vec);
+                }
+            }
+            Self::Heap(vec) => vec.push(host),
+        }
+    }
+}
+
+impl<'a> Deref for RequestHosts<'a> {
+    type Target = [&'a str];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
 
 /// Proxy service that handles HTTP requests and routes them to upstream servers
 #[derive(Clone)]
@@ -17,24 +64,38 @@ pub struct ProxyService {
     config: Arc<Config>,
     is_tls: bool,
     challenge_store: Arc<ChallengeStore>,
+    alt_svc_header: Option<http::HeaderValue>,
 }
 
 impl ProxyService {
     /// Create a new proxy service with the given configuration
     pub fn new(config: Arc<Config>, is_tls: bool, challenge_store: Arc<ChallengeStore>) -> Self {
+        let alt_svc_header = if is_tls {
+            config.http3_port().and_then(|port| {
+                http::HeaderValue::from_str(&format!("h3=\":{}\"; ma=86400", port)).ok()
+            })
+        } else {
+            None
+        };
+
         Self {
             config,
             is_tls,
             challenge_store,
+            alt_svc_header,
         }
     }
 
-    /// Parse upstream URL and return host, port, and whether to use TLS
+    #[inline]
+    fn matched_route(&self, ctx: &ProxyContext) -> Option<&RouteConfig> {
+        ctx.route_index.and_then(|idx| self.config.routes.get(idx))
+    }
+
+    /// Fallback parser used only when a `RouteConfig` was constructed manually without `prepare_caches()`.
     fn parse_upstream(route: &RouteConfig) -> Result<(String, u16, bool), Box<pingora::Error>> {
         let url = &route.upstream.url;
         let use_tls = route.upstream.protocol.is_tls();
 
-        // Parse the URL to extract host and port
         let parsed = Url::parse(url).map_err(|e| {
             error!("Failed to parse upstream URL '{}': {}", url, e);
             pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader)
@@ -61,67 +122,71 @@ impl ProxyService {
         uri: &http::Uri,
         route: &RouteConfig,
     ) -> Result<Option<http::Uri>, Box<pingora::Error>> {
-        let mut rewritten = false;
-        let mut parts = uri.clone().into_parts();
+        if route.rewrite_regex.is_none() && route.rewrite_query_regex.is_none() {
+            return Ok(None);
+        }
 
+        let mut rewritten = false;
         let path = uri.path();
-        let mut new_path = path.to_string();
+        let mut new_path: Option<String> = None;
         if let (Some(regex), Some(rewrite)) = (&route.rewrite_regex, &route.rewrite) {
             let res = regex.replace(path, &rewrite.to);
             if res != path {
-                new_path = res.to_string();
+                new_path = Some(res.into_owned());
                 rewritten = true;
             }
         }
 
         let had_query = uri.query().is_some();
         let query = uri.query().unwrap_or("");
-        let mut new_query = query.to_string();
+        let mut new_query: Option<String> = None;
         if let (Some(regex), Some(rewrite)) = (&route.rewrite_query_regex, &route.rewrite_query) {
             let res = regex.replace(query, &rewrite.to);
             if res != query {
-                new_query = res.to_string();
+                new_query = Some(res.into_owned());
                 rewritten = true;
             }
         }
 
-        if rewritten {
-            let has_query_component = had_query || !new_query.is_empty();
-            let path_and_query = if has_query_component {
-                format!("{}?{}", new_path, new_query)
-            } else {
-                new_path
-            };
-
-            parts.path_and_query = Some(path_and_query.parse().map_err(|e| {
-                error!("Invalid rewritten path and query: {}", e);
-                pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader)
-            })?);
-
-            let new_uri = http::Uri::from_parts(parts).map_err(|e| {
-                error!("Failed to build URI: {}", e);
-                pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader)
-            })?;
-            Ok(Some(new_uri))
-        } else {
-            Ok(None)
+        if !rewritten {
+            return Ok(None);
         }
+
+        let mut parts = uri.clone().into_parts();
+        let final_path = new_path.as_deref().unwrap_or(path);
+        let final_query = new_query.as_deref().unwrap_or(query);
+        let has_query_component = had_query || !final_query.is_empty();
+        let path_and_query = if has_query_component {
+            format!("{}?{}", final_path, final_query)
+        } else {
+            final_path.to_string()
+        };
+
+        parts.path_and_query = Some(path_and_query.parse().map_err(|e| {
+            error!("Invalid rewritten path and query: {}", e);
+            pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader)
+        })?);
+
+        let new_uri = http::Uri::from_parts(parts).map_err(|e| {
+            error!("Failed to build URI: {}", e);
+            pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader)
+        })?;
+        Ok(Some(new_uri))
     }
 
-    fn original_host(request: &RequestHeader) -> Option<String> {
+    fn original_host(request: &RequestHeader) -> Option<&str> {
         request
             .headers
             .get_all("host")
             .iter()
-            .find_map(|value| value.to_str().ok().map(str::to_owned))
+            .find_map(|value| value.to_str().ok())
             .or_else(|| {
                 request
                     .headers
                     .get(":authority")
                     .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned)
             })
-            .or_else(|| request.uri.host().map(str::to_owned))
+            .or_else(|| request.uri.host())
     }
 
     fn expand_header_value(template: &str, host: Option<&str>) -> String {
@@ -129,6 +194,7 @@ impl ProxyService {
         template.replace("$http_host", host).replace("$host", host)
     }
 
+    #[inline]
     fn is_local_upstream(host: &str) -> bool {
         matches!(host, "127.0.0.1" | "localhost" | "::1")
     }
@@ -136,8 +202,8 @@ impl ProxyService {
 
 /// Context passed between request phases
 pub struct ProxyContext {
-    /// The matched route for this request
-    pub route: Option<RouteConfig>,
+    /// Index into `Config::routes` for the matched route (zero-copy)
+    pub route_index: Option<usize>,
     /// Whether this is a WebSocket upgrade request
     pub is_websocket: bool,
     /// Whether this request should use HTTP/2 upstream transport
@@ -148,9 +214,10 @@ pub struct ProxyContext {
 impl ProxyHttp for ProxyService {
     type CTX = ProxyContext;
 
+    #[inline]
     fn new_ctx(&self) -> Self::CTX {
         ProxyContext {
-            route: None,
+            route_index: None,
             is_websocket: false,
             is_http2_upstream: false,
         }
@@ -196,14 +263,14 @@ impl ProxyHttp for ProxyService {
             }
         }
 
-        // Get host(s) from request
-        // Check both 'host' header (HTTP/1.1) and ':authority' pseudo-header (HTTP/2/gRPC)
-        let mut hosts: Vec<&str> = req_header
-            .headers
-            .get_all("host")
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .collect();
+        // Get host(s) from request without heap allocation for typical single-host requests.
+        // Check both 'host' header (HTTP/1.1) and ':authority' pseudo-header (HTTP/2/gRPC).
+        let mut hosts = RequestHosts::new();
+        for value in req_header.headers.get_all("host") {
+            if let Ok(s) = value.to_str() {
+                hosts.push(s);
+            }
+        }
 
         // For HTTP/2 (gRPC), also check the :authority pseudo-header
         if hosts.is_empty() {
@@ -221,17 +288,14 @@ impl ProxyHttp for ProxyService {
             }
         }
 
-        // Get path from request
-        let path = req_header.uri.path();
-
-        info!(
+        debug!(
             "Processing request: hosts={:?}, path={}, is_tls={}",
-            hosts, path, self.is_tls
+            &*hosts, path, self.is_tls
         );
         debug!("Request headers: {:?}", req_header.headers);
 
-        // Find matching route
-        let route = self.config.find_route(&hosts, path);
+        // Find matching route (index + zero-copy reference)
+        let matched = self.config.find_route_with_index(&hosts, path);
 
         // Check for redirect if not TLS
         if !self.is_tls {
@@ -256,7 +320,7 @@ impl ProxyHttp for ProxyService {
 
             let should_redirect = if is_proto_https {
                 false
-            } else if let Some(r) = &route {
+            } else if let Some((_, r)) = matched {
                 r.force_https_redirect
                     .unwrap_or(self.config.listen.force_https_redirect)
             } else {
@@ -266,7 +330,6 @@ impl ProxyHttp for ProxyService {
             if should_redirect {
                 let https_port = self.config.listen.https_port.unwrap_or(443);
 
-                // Construct redirect URL
                 let host_str = hosts
                     .first()
                     .copied()
@@ -287,7 +350,7 @@ impl ProxyHttp for ProxyService {
                     .unwrap_or("/");
                 let location = format!("https://{}{}{}", host_str, port_str, uri);
 
-                info!("Redirecting HTTP request to: {}", location);
+                debug!("Redirecting HTTP request to: {}", location);
 
                 let mut header = pingora::http::ResponseHeader::build(301, Some(4))?;
                 header.insert_header("Location", location)?;
@@ -300,10 +363,8 @@ impl ProxyHttp for ProxyService {
             }
         }
 
-        // If no route found (and no redirect happening), we will fail in upstream_peer
-        // But we store what we found
-        if let Some(r) = route {
-            ctx.route = Some(r.clone());
+        if let Some((idx, _)) = matched {
+            ctx.route_index = Some(idx);
         }
 
         Ok(false)
@@ -315,14 +376,13 @@ impl ProxyHttp for ProxyService {
         session: &mut Session,
         ctx: &mut Self::CTX,
     ) -> Result<Box<HttpPeer>, Box<pingora::Error>> {
-        // Route should have been found in request_filter
-        let route = ctx.route.as_ref().ok_or_else(|| {
+        let route = self.matched_route(ctx).ok_or_else(|| {
             let req_header = session.req_header();
             warn!("No route found for path={}", req_header.uri.path());
             pingora::Error::new(pingora::ErrorType::ConnectNoRoute)
         })?;
 
-        info!(
+        debug!(
             "Routing to upstream: hosts={:?}, path_prefix={:?}, upstream={}",
             route.hosts, route.path_prefix, route.upstream.url
         );
@@ -347,31 +407,45 @@ impl ProxyHttp for ProxyService {
             .unwrap_or(false)
             || route.upstream.protocol.is_http2();
 
-        // Store context
         ctx.is_websocket = is_websocket;
         ctx.is_http2_upstream = is_http2_upstream;
 
-        // Parse upstream and create peer
-        let (host, port, use_tls) = Self::parse_upstream(route)?;
-
-        debug!(
-            "Upstream peer: {}:{}, TLS={}, WebSocket={}, HTTP/2={}",
-            host, port, use_tls, is_websocket, is_http2_upstream
-        );
-
-        let mut peer = HttpPeer::new((host.as_str(), port), use_tls, host.clone());
         let timeouts = &self.config.timeouts;
+        let mut peer = if let Some(parsed) = &route.parsed_upstream {
+            debug!(
+                "Upstream peer: {}:{}, TLS={}, WebSocket={}, HTTP/2={}",
+                parsed.host, parsed.port, parsed.use_tls, is_websocket, is_http2_upstream
+            );
+            let mut p = HttpPeer::new(
+                (parsed.host.as_str(), parsed.port),
+                parsed.use_tls,
+                parsed.host.clone(),
+            );
+            p.options.idle_timeout = timeouts
+                .upstream_idle_secs(parsed.is_local)
+                .map(Duration::from_secs);
+            p
+        } else {
+            let (host, port, use_tls) = Self::parse_upstream(route)?;
+            debug!(
+                "Upstream peer: {}:{}, TLS={}, WebSocket={}, HTTP/2={}",
+                host, port, use_tls, is_websocket, is_http2_upstream
+            );
+            let is_local = Self::is_local_upstream(&host);
+            let mut p = HttpPeer::new((host.as_str(), port), use_tls, host.clone());
+            p.options.idle_timeout = timeouts
+                .upstream_idle_secs(is_local)
+                .map(Duration::from_secs);
+            p
+        };
+
         peer.options.connection_timeout = timeouts.upstream_connect_secs.map(Duration::from_secs);
         peer.options.total_connection_timeout = timeouts
             .upstream_total_connect_secs
             .map(Duration::from_secs);
         peer.options.read_timeout = timeouts.upstream_read_secs.map(Duration::from_secs);
         peer.options.write_timeout = timeouts.upstream_write_secs.map(Duration::from_secs);
-        peer.options.idle_timeout = timeouts
-            .upstream_idle_secs(Self::is_local_upstream(&host))
-            .map(Duration::from_secs);
 
-        // Configure for HTTP/2 upstream when requested.
         if is_http2_upstream {
             peer.options.alpn = pingora::protocols::ALPN::H2;
         }
@@ -386,14 +460,57 @@ impl ProxyHttp for ProxyService {
         upstream_request: &mut RequestHeader,
         ctx: &mut Self::CTX,
     ) -> Result<(), Box<pingora::Error>> {
-        // Set proper Host header for upstream
-        if let Some(route) = &ctx.route {
-            // Apply path/query rewrite if configured
-            if let Some(new_uri) = Self::rewrite_uri(&upstream_request.uri, route)? {
-                upstream_request.set_uri(new_uri);
+        if let Some(route) = self.matched_route(ctx) {
+            // Apply path/query rewrite only when configured
+            if route.rewrite_regex.is_some() || route.rewrite_query_regex.is_some() {
+                if let Some(new_uri) = Self::rewrite_uri(&upstream_request.uri, route)? {
+                    upstream_request.set_uri(new_uri);
+                }
             }
 
-            if let Ok(parsed) = Url::parse(&route.upstream.url) {
+            if let Some(parsed) = &route.parsed_upstream {
+                if let Some(host_hdr) = &parsed.host_header {
+                    upstream_request
+                        .insert_header("Host", host_hdr.clone())
+                        .map_err(|e| {
+                            error!("Failed to set Host header: {}", e);
+                            pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader)
+                        })?;
+                }
+
+                if let Some(upstream_path) = &parsed.base_path {
+                    let original_uri = &upstream_request.uri;
+                    let original_path = original_uri.path();
+                    let original_query = original_uri.query();
+
+                    let new_path = if original_path == "/" {
+                        upstream_path.as_str().to_string()
+                    } else {
+                        format!("{}{}", upstream_path.trim_end_matches('/'), original_path)
+                    };
+
+                    let path_and_query = if let Some(query) = original_query {
+                        format!("{}?{}", new_path, query)
+                    } else {
+                        new_path
+                    };
+
+                    debug!(
+                        "Rewriting URI path from {} to {}",
+                        original_path, path_and_query
+                    );
+
+                    let new_uri = http::uri::Uri::builder()
+                        .path_and_query(path_and_query.as_str())
+                        .build()
+                        .map_err(|e| {
+                            error!("Failed to build new URI: {}", e);
+                            pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader)
+                        })?;
+
+                    upstream_request.set_uri(new_uri);
+                }
+            } else if let Ok(parsed) = Url::parse(&route.upstream.url) {
                 if let Some(host) = parsed.host_str() {
                     let host_value = if let Some(port) = parsed.port() {
                         format!("{}:{}", host, port)
@@ -410,24 +527,19 @@ impl ProxyHttp for ProxyService {
 
                     debug!("Set upstream Host header to: {}", host_value);
                 }
-            }
 
-            if let Ok(parsed) = Url::parse(&route.upstream.url) {
-                // Rewrite URI path to include upstream path
                 let upstream_path = parsed.path();
                 if !upstream_path.is_empty() && upstream_path != "/" {
                     let original_uri = &upstream_request.uri;
                     let original_path = original_uri.path();
                     let original_query = original_uri.query();
 
-                    // Combine upstream path with request path
                     let new_path = if original_path == "/" {
                         upstream_path.to_string()
                     } else {
                         format!("{}{}", upstream_path.trim_end_matches('/'), original_path)
                     };
 
-                    // Build path_and_query string
                     let path_and_query = if let Some(query) = original_query {
                         format!("{}?{}", new_path, query)
                     } else {
@@ -439,7 +551,6 @@ impl ProxyHttp for ProxyService {
                         original_path, path_and_query
                     );
 
-                    // Build new URI
                     let new_uri = http::uri::Uri::builder()
                         .path_and_query(path_and_query.as_str())
                         .build()
@@ -453,30 +564,63 @@ impl ProxyHttp for ProxyService {
             }
 
             // Apply custom headers from route configuration
-            let original_host = Self::original_host(session.req_header());
-            for (key, value) in &route.headers {
-                let expanded_value = Self::expand_header_value(value, original_host.as_deref());
+            if !route.compiled_headers.is_empty() {
+                let mut original_host_cache: Option<Option<&str>> = None;
+                for header in &route.compiled_headers {
+                    match &header.value {
+                        CompiledHeaderValue::Static(hv) => {
+                            upstream_request
+                                .insert_header(header.name.clone(), hv.clone())
+                                .map_err(|e| {
+                                    error!("Failed to insert header '{}': {}", header.name, e);
+                                    pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader)
+                                })?;
+                        }
+                        CompiledHeaderValue::Dynamic(template) => {
+                            let host = *original_host_cache
+                                .get_or_insert_with(|| Self::original_host(session.req_header()));
+                            let expanded_value = Self::expand_header_value(template, host);
+                            let header_value =
+                                http::header::HeaderValue::from_bytes(expanded_value.as_bytes())
+                                    .map_err(|e| {
+                                        error!("Invalid header value for '{}': {}", header.name, e);
+                                        pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader)
+                                    })?;
+                            upstream_request
+                                .insert_header(header.name.clone(), header_value)
+                                .map_err(|e| {
+                                    error!("Failed to insert header '{}': {}", header.name, e);
+                                    pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader)
+                                })?;
+                        }
+                    }
+                }
+            } else if !route.headers.is_empty() {
+                let original_host = Self::original_host(session.req_header());
+                for (key, value) in &route.headers {
+                    let expanded_value = Self::expand_header_value(value, original_host);
 
-                // Create owned HeaderName and HeaderValue
-                let header_name =
-                    http::header::HeaderName::from_bytes(key.as_bytes()).map_err(|e| {
-                        error!("Invalid header name '{}': {}", key, e);
-                        pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader)
-                    })?;
-                let header_value = http::header::HeaderValue::from_bytes(expanded_value.as_bytes())
-                    .map_err(|e| {
-                        error!("Invalid header value for '{}': {}", key, e);
-                        pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader)
-                    })?;
+                    let header_name =
+                        http::header::HeaderName::from_bytes(key.as_bytes()).map_err(|e| {
+                            error!("Invalid header name '{}': {}", key, e);
+                            pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader)
+                        })?;
+                    let header_value =
+                        http::header::HeaderValue::from_bytes(expanded_value.as_bytes()).map_err(
+                            |e| {
+                                error!("Invalid header value for '{}': {}", key, e);
+                                pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader)
+                            },
+                        )?;
 
-                // Use insert_header method with owned values
-                upstream_request
-                    .insert_header(header_name, header_value)
-                    .map_err(|e| {
-                        error!("Failed to insert header '{}': {}", key, e);
-                        pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader)
-                    })?;
-                debug!("Set custom header: {} = {}", key, expanded_value);
+                    upstream_request
+                        .insert_header(header_name, header_value)
+                        .map_err(|e| {
+                            error!("Failed to insert header '{}': {}", key, e);
+                            pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader)
+                        })?;
+                    debug!("Set custom header: {} = {}", key, expanded_value);
+                }
             }
         }
 
@@ -499,7 +643,6 @@ impl ProxyHttp for ProxyService {
                     })?;
             }
 
-            // Also copy Sec-WebSocket-Key and Version if missing
             let ws_headers = [
                 "Sec-WebSocket-Key",
                 "Sec-WebSocket-Version",
@@ -524,36 +667,44 @@ impl ProxyHttp for ProxyService {
             );
         }
 
-        // For HTTP/2 upstream protocols, preserve protocol-specific headers.
         if ctx.is_http2_upstream {
             debug!("HTTP/2 upstream request, preserving protocol-specific headers");
         }
 
-        // Add X-Forwarded-For and X-Real-IP headers
+        // Add X-Forwarded-For and X-Real-IP headers without allocating an intermediate String
         if let Some(client_addr) = session.client_addr() {
             if let Some(ip) = client_addr.as_inet() {
-                let ip_str = ip.ip().to_string();
-                let is_loopback = ip.ip().is_loopback();
-
-                // If request comes from loopback (e.g. internal HTTP/3 reverse proxy)
-                // and already has X-Real-IP, preserve original client IP.
-                let has_real_ip = session.req_header().headers.get("X-Real-IP").is_some();
-                if !(is_loopback && has_real_ip) {
-                    let _ = upstream_request.insert_header("X-Real-IP", ip_str.clone());
-                }
-
-                // Set or append to X-Forwarded-For
-                if let Some(existing_xff) = session.req_header().headers.get("X-Forwarded-For") {
-                    if let Ok(xff_str) = existing_xff.to_str() {
-                        if !is_loopback {
-                            let new_xff = format!("{}, {}", xff_str, ip_str);
-                            let _ = upstream_request.insert_header("X-Forwarded-For", new_xff);
-                        } else {
-                            let _ = upstream_request.insert_header("X-Forwarded-For", xff_str);
-                        }
+                let mut ip_buf = [0u8; 64];
+                let ip_len = {
+                    use std::io::Write;
+                    let mut cursor = std::io::Cursor::new(&mut ip_buf[..]);
+                    let _ = write!(cursor, "{}", ip.ip());
+                    cursor.position() as usize
+                };
+                if let Ok(ip_hv) = http::HeaderValue::from_bytes(&ip_buf[..ip_len]) {
+                    let is_loopback = ip.ip().is_loopback();
+                    let has_real_ip = session.req_header().headers.get("X-Real-IP").is_some();
+                    if !(is_loopback && has_real_ip) {
+                        let _ = upstream_request.insert_header("X-Real-IP", ip_hv.clone());
                     }
-                } else {
-                    let _ = upstream_request.insert_header("X-Forwarded-For", ip_str);
+
+                    if let Some(existing_xff) = session.req_header().headers.get("X-Forwarded-For")
+                    {
+                        if let Ok(xff_str) = existing_xff.to_str() {
+                            if !is_loopback {
+                                let ip_str =
+                                    std::str::from_utf8(&ip_buf[..ip_len]).unwrap_or("");
+                                let new_xff = format!("{}, {}", xff_str, ip_str);
+                                let _ =
+                                    upstream_request.insert_header("X-Forwarded-For", new_xff);
+                            } else {
+                                let _ = upstream_request
+                                    .insert_header("X-Forwarded-For", existing_xff);
+                            }
+                        }
+                    } else {
+                        let _ = upstream_request.insert_header("X-Forwarded-For", ip_hv);
+                    }
                 }
             }
         }
@@ -568,19 +719,22 @@ impl ProxyHttp for ProxyService {
         upstream_response: &mut pingora::http::ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> Result<(), Box<pingora::Error>> {
-        if let Some(route) = &ctx.route {
-            for header_name in &route.hide_headers {
-                upstream_response.remove_header(header_name);
-                debug!("Removed response header: {}", header_name);
+        if let Some(route) = self.matched_route(ctx) {
+            if !route.compiled_hide_headers.is_empty() {
+                for header_name in &route.compiled_hide_headers {
+                    upstream_response.remove_header(header_name);
+                }
+            } else {
+                for header_name in &route.hide_headers {
+                    upstream_response.remove_header(header_name);
+                    debug!("Removed response header: {}", header_name);
+                }
             }
         }
 
-        // Advertise HTTP/3 support via Alt-Svc header if enabled
-        if self.is_tls {
-            if let Some(port) = self.config.http3_port() {
-                let alt_svc_value = format!("h3=\":{}\"; ma=86400", port);
-                let _ = upstream_response.insert_header("alt-svc", alt_svc_value);
-            }
+        // Advertise HTTP/3 support via pre-cached Alt-Svc header if enabled
+        if let Some(alt_svc) = &self.alt_svc_header {
+            let _ = upstream_response.insert_header("alt-svc", alt_svc.clone());
         }
 
         Ok(())
@@ -593,22 +747,23 @@ impl ProxyHttp for ProxyService {
         _e: Option<&pingora::Error>,
         ctx: &mut Self::CTX,
     ) {
-        let req_header = session.req_header();
-        let response_code = session.response_written().map(|r| r.status.as_u16());
+        if log::log_enabled!(log::Level::Debug) {
+            let req_header = session.req_header();
+            let response_code = session.response_written().map(|r| r.status.as_u16());
 
-        let upstream_info = ctx
-            .route
-            .as_ref()
-            .map(|r| r.upstream.url.as_str())
-            .unwrap_or("unknown");
+            let upstream_info = self
+                .matched_route(ctx)
+                .map(|r| r.upstream.url.as_str())
+                .unwrap_or("unknown");
 
-        info!(
-            "{} {} -> {} (upstream: {})",
-            req_header.method,
-            req_header.uri,
-            response_code.unwrap_or(0),
-            upstream_info
-        );
+            debug!(
+                "{} {} -> {} (upstream: {})",
+                req_header.method,
+                req_header.uri,
+                response_code.unwrap_or(0),
+                upstream_info
+            );
+        }
     }
 }
 
@@ -639,6 +794,9 @@ mod tests {
             rewrite_regex: Some(regex),
             rewrite_query: None,
             rewrite_query_regex: None,
+            parsed_upstream: None,
+            compiled_headers: Vec::new(),
+            compiled_hide_headers: Vec::new(),
         };
 
         // Test match
@@ -697,5 +855,20 @@ mod tests {
             "https://example.com:8443/api"
         );
         assert_eq!(ProxyService::expand_header_value("$host", None), "");
+    }
+
+    #[test]
+    fn test_request_hosts_inline_and_overflow() {
+        let mut hosts = RequestHosts::new();
+        hosts.push("a.local");
+        hosts.push("b.local");
+        assert_eq!(&*hosts, &["a.local", "b.local"]);
+        hosts.push("c.local");
+        hosts.push("d.local");
+        hosts.push("e.local");
+        assert_eq!(
+            &*hosts,
+            &["a.local", "b.local", "c.local", "d.local", "e.local"]
+        );
     }
 }

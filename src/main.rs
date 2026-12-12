@@ -1,6 +1,7 @@
 use log::{error, info, warn};
 use mimalloc::MiMalloc;
 use pingora::prelude::*;
+use pingora::server::configuration::ServerConf;
 use std::sync::Arc;
 
 #[global_allocator]
@@ -12,7 +13,7 @@ use raddy::acme::{
 use raddy::config::{self, Config};
 use raddy::http3::Http3Service;
 use raddy::proxy::ProxyService;
-use raddy::tls::DynamicCert;
+use raddy::tls::build_tls_settings;
 
 const H2_STREAM_WINDOW_SIZE: u32 = 8 * 1024 * 1024;
 const H2_CONNECTION_WINDOW_SIZE: u32 = 16 * 1024 * 1024;
@@ -183,8 +184,36 @@ fn main() {
         }
     };
 
-    // Create pingora server
-    let mut server = Server::new(Some(Opt::parse_args())).expect("Failed to create server");
+    // Create pingora server (use `-c` if explicitly given; otherwise apply optimized runtime defaults)
+    let opt = Opt::parse_args();
+    let mut server = if opt.conf.is_some() {
+        Server::new(Some(opt)).expect("Failed to create server")
+    } else {
+        let mut conf = ServerConf::new().unwrap_or_default();
+        let default_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        conf.threads = config.server.threads.unwrap_or(default_threads).max(1);
+        conf.work_stealing = config.server.work_stealing.unwrap_or(true);
+        conf.listener_tasks_per_fd = config
+            .server
+            .listener_tasks_per_fd
+            .unwrap_or(1)
+            .max(1);
+        if let Some(pool_size) = config.server.upstream_keepalive_pool_size {
+            conf.upstream_keepalive_pool_size = pool_size.max(1);
+        }
+        conf.grace_period_seconds = Some(config.server.grace_period_seconds.unwrap_or(5));
+        info!(
+            "Runtime defaults: threads={}, work_stealing={}, listener_tasks_per_fd={}, upstream_keepalive_pool_size={}, grace_period_seconds={:?}",
+            conf.threads,
+            conf.work_stealing,
+            conf.listener_tasks_per_fd,
+            conf.upstream_keepalive_pool_size,
+            conf.grace_period_seconds
+        );
+        Server::new_with_opt_and_conf(Some(opt), conf)
+    };
     server.bootstrap();
 
     // Setup HTTP listener
@@ -214,13 +243,9 @@ fn main() {
                 logic.h2_options = Some(build_h2_options());
             }
 
-            // Use dynamic certificate callback for TLS with SNI-based selection
-            let dynamic_cert = DynamicCert::new(cert_store.clone());
-
-            let mut tls_settings =
-                pingora::listeners::tls::TlsSettings::with_callbacks(dynamic_cert)
-                    .expect("Failed to create TLS settings with callbacks");
-            tls_settings.enable_h2();
+            // Use synchronous SNI certificate selection callback for single-phase TLS handshake
+            let tls_settings =
+                build_tls_settings(cert_store.clone()).expect("Failed to build TLS settings");
             https_proxy.add_tls_with_settings(&addr, None, tls_settings);
             server.add_service(https_proxy);
         } else {

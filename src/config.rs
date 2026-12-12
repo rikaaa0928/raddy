@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
+use url::Url;
 
 /// Main configuration structure
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -10,9 +11,32 @@ pub struct Config {
     /// Proxy timeout configuration
     #[serde(default)]
     pub timeouts: TimeoutConfig,
+    /// Optional Pingora runtime configuration (overridden by `-c/--conf` if supplied)
+    #[serde(default)]
+    pub server: ServerRuntimeConfig,
     /// Route configurations
     #[serde(deserialize_with = "deserialize_routes")]
     pub routes: Vec<RouteConfig>,
+}
+
+/// Optional Pingora server runtime defaults (overridden by `-c/--conf` if supplied).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ServerRuntimeConfig {
+    /// Worker threads per listening service (defaults to available CPU parallelism).
+    #[serde(default)]
+    pub threads: Option<usize>,
+    /// Whether worker threads steal tasks from each other (defaults to true / Tokio Steal runtime).
+    #[serde(default)]
+    pub work_stealing: Option<bool>,
+    /// Number of accept tasks per listening socket (defaults to 1).
+    #[serde(default)]
+    pub listener_tasks_per_fd: Option<usize>,
+    /// Upstream keepalive connection pool size multiplier per service.
+    #[serde(default)]
+    pub upstream_keepalive_pool_size: Option<usize>,
+    /// Graceful shutdown grace period in seconds on SIGTERM (defaults to 5).
+    #[serde(default)]
+    pub grace_period_seconds: Option<u64>,
 }
 
 /// Proxy timeout configuration. Values are expressed in seconds.
@@ -250,16 +274,43 @@ where
                     if path.hosts.is_none() {
                         path.hosts = hosts.clone();
                     }
+                    path.prepare_caches();
                     routes.push(path);
                 }
             }
-            RawRouteConfig::Single(route) => {
+            RawRouteConfig::Single(mut route) => {
+                route.prepare_caches();
                 routes.push(*route);
             }
         }
     }
 
     Ok(routes)
+}
+
+/// Pre-parsed upstream target metadata to avoid per-request `Url::parse` calls.
+#[derive(Debug, Clone)]
+pub struct ParsedUpstream {
+    pub host: String,
+    pub port: u16,
+    pub use_tls: bool,
+    pub is_local: bool,
+    pub host_header: Option<http::HeaderValue>,
+    pub base_path: Option<String>,
+}
+
+/// Pre-compiled route custom header value.
+#[derive(Debug, Clone)]
+pub enum CompiledHeaderValue {
+    Static(http::HeaderValue),
+    Dynamic(String),
+}
+
+/// Pre-compiled route custom header entry.
+#[derive(Debug, Clone)]
+pub struct CompiledHeader {
+    pub name: http::header::HeaderName,
+    pub value: CompiledHeaderValue,
 }
 
 /// Route configuration for matching requests
@@ -295,6 +346,96 @@ pub struct RouteConfig {
     /// Compiled regex for query rewriting (internal use)
     #[serde(skip)]
     pub rewrite_query_regex: Option<regex::Regex>,
+    /// Pre-parsed upstream URL components (internal use)
+    #[serde(skip)]
+    pub parsed_upstream: Option<ParsedUpstream>,
+    /// Pre-compiled custom request headers (internal use)
+    #[serde(skip)]
+    pub compiled_headers: Vec<CompiledHeader>,
+    /// Pre-compiled response hide header names (internal use)
+    #[serde(skip)]
+    pub compiled_hide_headers: Vec<http::header::HeaderName>,
+}
+
+impl RouteConfig {
+    /// Pre-parse upstream URL and static headers so request hot paths avoid allocations.
+    pub fn prepare_caches(&mut self) {
+        self.parsed_upstream = Self::try_parse_upstream(&self.upstream);
+        self.compiled_headers = Self::try_compile_headers(&self.headers);
+        self.compiled_hide_headers = Self::try_compile_hide_headers(&self.hide_headers);
+    }
+
+    fn try_parse_upstream(upstream: &UpstreamConfig) -> Option<ParsedUpstream> {
+        let parsed = Url::parse(&upstream.url).ok()?;
+        let host = parsed.host_str()?;
+        let default_port = match upstream.protocol {
+            Protocol::Http | Protocol::Ws | Protocol::H2c | Protocol::Grpc => 80,
+            Protocol::Https | Protocol::Wss | Protocol::H2 | Protocol::GrpcTls => 443,
+        };
+        let port = parsed.port().unwrap_or(default_port);
+        let use_tls = upstream.protocol.is_tls();
+        let is_local = matches!(host, "127.0.0.1" | "localhost" | "::1");
+        let host_header = if let Some(explicit_port) = parsed.port() {
+            http::HeaderValue::from_str(&format!("{}:{}", host, explicit_port)).ok()
+        } else {
+            http::HeaderValue::from_str(host).ok()
+        };
+        let upstream_path = parsed.path();
+        let base_path = if !upstream_path.is_empty() && upstream_path != "/" {
+            Some(upstream_path.to_string())
+        } else {
+            None
+        };
+        Some(ParsedUpstream {
+            host: host.to_string(),
+            port,
+            use_tls,
+            is_local,
+            host_header,
+            base_path,
+        })
+    }
+
+    fn try_compile_headers(
+        headers: &std::collections::HashMap<String, String>,
+    ) -> Vec<CompiledHeader> {
+        if headers.is_empty() {
+            return Vec::new();
+        }
+        let mut compiled = Vec::with_capacity(headers.len());
+        for (key, value) in headers {
+            let Ok(name) = http::header::HeaderName::from_bytes(key.as_bytes()) else {
+                return Vec::new();
+            };
+            let compiled_val = if !value.contains("$host") && !value.contains("$http_host") {
+                let Ok(hv) = http::header::HeaderValue::from_bytes(value.as_bytes()) else {
+                    return Vec::new();
+                };
+                CompiledHeaderValue::Static(hv)
+            } else {
+                CompiledHeaderValue::Dynamic(value.clone())
+            };
+            compiled.push(CompiledHeader {
+                name,
+                value: compiled_val,
+            });
+        }
+        compiled
+    }
+
+    fn try_compile_hide_headers(hide_headers: &[String]) -> Vec<http::header::HeaderName> {
+        if hide_headers.is_empty() {
+            return Vec::new();
+        }
+        let mut compiled = Vec::with_capacity(hide_headers.len());
+        for name in hide_headers {
+            let Ok(hdr) = http::header::HeaderName::from_bytes(name.as_bytes()) else {
+                return Vec::new();
+            };
+            compiled.push(hdr);
+        }
+        compiled
+    }
 }
 
 /// Path rewriting configuration
@@ -393,7 +534,7 @@ impl Config {
                 source: e,
             })?;
 
-        // Compile regexes for rewrite rules
+        // Compile regexes for rewrite rules and ensure upstream caches are prepared
         for (i, route) in config.routes.iter_mut().enumerate() {
             if let Some(rewrite) = &route.rewrite {
                 let regex = regex::Regex::new(&rewrite.pattern).map_err(|e| {
@@ -413,6 +554,7 @@ impl Config {
                 })?;
                 route.rewrite_query_regex = Some(regex);
             }
+            route.prepare_caches();
         }
 
         config.validate()?;
@@ -503,15 +645,26 @@ impl Config {
         None
     }
 
-    /// Find a matching route for the given host(s) and path
-    pub fn find_route(&self, hosts: &[&str], path: &str) -> Option<&RouteConfig> {
-        // First, try to find an exact match with both host and path_prefix
-        for route in &self.routes {
+    #[inline]
+    fn host_matches(req_host: &str, route_host: &str) -> bool {
+        req_host == route_host
+            || (req_host.len() > route_host.len()
+                && req_host.starts_with(route_host)
+                && req_host.as_bytes()[route_host.len()] == b':')
+    }
+
+    /// Find a matching route index and reference for the given host(s) and path.
+    pub fn find_route_with_index(
+        &self,
+        hosts: &[&str],
+        path: &str,
+    ) -> Option<(usize, &RouteConfig)> {
+        for (idx, route) in self.routes.iter().enumerate() {
             let host_matches = match &route.hosts {
                 Some(route_hosts) => route_hosts.iter().any(|route_host| {
-                    hosts.iter().any(|req_host| {
-                        req_host == route_host || req_host.starts_with(&format!("{}:", route_host))
-                    })
+                    hosts
+                        .iter()
+                        .any(|req_host| Self::host_matches(req_host, route_host))
                 }),
                 None => true,
             };
@@ -522,11 +675,16 @@ impl Config {
             };
 
             if host_matches && path_matches {
-                return Some(route);
+                return Some((idx, route));
             }
         }
 
         None
+    }
+
+    /// Find a matching route for the given host(s) and path
+    pub fn find_route(&self, hosts: &[&str], path: &str) -> Option<&RouteConfig> {
+        self.find_route_with_index(hosts, path).map(|(_, r)| r)
     }
 }
 
@@ -623,6 +781,9 @@ upstream:
             rewrite_regex: None,
             rewrite_query: None,
             rewrite_query_regex: None,
+            parsed_upstream: None,
+            compiled_headers: Vec::new(),
+            compiled_hide_headers: Vec::new(),
         };
 
         let routes = vec![route1];
@@ -644,15 +805,55 @@ upstream:
                 http3_connection_window_size: None,
             },
             timeouts: TimeoutConfig::default(),
+            server: ServerRuntimeConfig::default(),
             routes,
         };
 
         // Match first host
         assert!(config.find_route(&["example.com"], "/").is_some());
+        // Match host with port (zero-alloc prefix check)
+        assert!(config.find_route(&["example.com:8443"], "/").is_some());
+        // Avoid partial prefix false match without colon boundary
+        assert!(config.find_route(&["example.com.evil"], "/").is_none());
         // Match second host
         assert!(config.find_route(&["alias.com"], "/").is_some());
         // No match
         assert!(config.find_route(&["other.com"], "/").is_none());
+    }
+
+    #[test]
+    fn test_preparsed_upstream_and_headers() {
+        let yaml = r#"
+listen:
+  address: "0.0.0.0"
+  http_port: 80
+routes:
+  - host: "bench.local"
+    upstream:
+      url: "http://127.0.0.1:18080/api"
+      protocol: http
+    headers:
+      X-Static: "ok"
+      Host: "$host"
+    hide_headers:
+      - "X-Powered-By"
+"#;
+        let config: Config = serde_yaml::from_str(yaml).unwrap();
+        let parsed = config.routes[0]
+            .parsed_upstream
+            .as_ref()
+            .expect("upstream should be pre-parsed");
+        assert_eq!(parsed.host, "127.0.0.1");
+        assert_eq!(parsed.port, 18080);
+        assert!(!parsed.use_tls);
+        assert!(parsed.is_local);
+        assert_eq!(
+            parsed.host_header.as_ref().and_then(|v| v.to_str().ok()),
+            Some("127.0.0.1:18080")
+        );
+        assert_eq!(parsed.base_path.as_deref(), Some("/api"));
+        assert_eq!(config.routes[0].compiled_headers.len(), 2);
+        assert_eq!(config.routes[0].compiled_hide_headers.len(), 1);
     }
 
     #[test]

@@ -247,17 +247,39 @@ impl CertStore {
 
     /// Get certificate for a specific domain
     pub fn get_for_domain(&self, domain: &str) -> Option<Arc<CertKeyPair>> {
-        let clean = domain.trim_end_matches('.').to_ascii_lowercase();
+        let trimmed = domain.trim_end_matches('.');
         let certs = self.certs.load();
-        certs.get(&clean).cloned().or_else(|| certs.get(domain).cloned())
+        if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            certs.get(trimmed).cloned().or_else(|| {
+                if trimmed.len() != domain.len() {
+                    certs.get(domain).cloned()
+                } else {
+                    None
+                }
+            })
+        } else {
+            let clean = trimmed.to_ascii_lowercase();
+            certs.get(&clean).cloned().or_else(|| certs.get(domain).cloned())
+        }
     }
 
     /// Get pre-parsed certificate for a configured domain.
     /// This avoids PEM re-parsing on every TLS handshake.
     pub fn get_parsed_for_domain(&self, domain: &str) -> Option<Arc<ParsedCert>> {
-        let clean = domain.trim_end_matches('.').to_ascii_lowercase();
+        let trimmed = domain.trim_end_matches('.');
         let parsed = self.parsed_certs.load();
-        parsed.get(&clean).cloned().or_else(|| parsed.get(domain).cloned())
+        if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            parsed.get(trimmed).cloned().or_else(|| {
+                if trimmed.len() != domain.len() {
+                    parsed.get(domain).cloned()
+                } else {
+                    None
+                }
+            })
+        } else {
+            let clean = trimmed.to_ascii_lowercase();
+            parsed.get(&clean).cloned().or_else(|| parsed.get(domain).cloned())
+        }
     }
 
     /// Get any available certificate from the store as a fallback
