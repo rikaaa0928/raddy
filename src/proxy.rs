@@ -1193,7 +1193,13 @@ async fn connect_new_h2_conn(
                 pingora::Error::new(pingora::ErrorType::InternalError)
             })?;
             conf.set_verify(boring::ssl::SslVerifyMode::PEER);
-            if let Ok(ip) = spec.key.host.parse::<std::net::IpAddr>() {
+            let normalized_host = spec
+                .key
+                .host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(&spec.key.host);
+            if let Ok(ip) = normalized_host.parse::<std::net::IpAddr>() {
                 conf.set_use_server_name_indication(false);
                 conf.set_verify_hostname(false);
                 let _ = conf.param_mut().set_ip(ip);
@@ -1612,45 +1618,63 @@ async fn forward_upstream_h2_resp_to_downstream(
 }
 
 impl ProxyService {
+    #[inline]
+    fn format_h2_authority(host_header: Option<String>, host: &str, port: u16) -> String {
+        host_header.unwrap_or_else(|| {
+            if host.contains(':') && !host.starts_with('[') {
+                format!("[{}]:{}", host, port)
+            } else {
+                format!("{}:{}", host, port)
+            }
+        })
+    }
+
+    fn resolve_h2_upstream_parts(
+        route: &RouteConfig,
+    ) -> Result<(String, u16, bool, bool, Option<String>, Option<String>), Box<pingora::Error>>
+    {
+        if let Some(parsed) = &route.parsed_upstream {
+            Ok((
+                parsed.host.clone(),
+                parsed.port,
+                parsed.use_tls,
+                parsed.is_local,
+                parsed
+                    .host_header
+                    .as_ref()
+                    .and_then(|hv| hv.to_str().ok())
+                    .map(|s| s.to_string()),
+                parsed.base_path.clone(),
+            ))
+        } else {
+            let (h, p, tls) = Self::parse_upstream(route)?;
+            let is_local = Self::is_local_upstream(&h);
+            let parsed_url = Url::parse(&route.upstream.url).ok();
+            let hh = parsed_url.as_ref().and_then(|u| {
+                u.host_str().map(|hs| match u.port() {
+                    Some(explicit_port) => format!("{}:{}", hs, explicit_port),
+                    None => hs.to_string(),
+                })
+            });
+            let bp = parsed_url.and_then(|u| {
+                let up = u.path();
+                if !up.is_empty() && up != "/" {
+                    Some(up.to_string())
+                } else {
+                    None
+                }
+            });
+            Ok((h, p, tls, is_local, hh, bp))
+        }
+    }
+
     fn build_h2_spec_and_request(
         &self,
         v2: &pingora::protocols::http::v2::server::HttpSession,
         route: &RouteConfig,
     ) -> Result<(H2ConnectSpec, http::Request<()>), Box<pingora::Error>> {
         let (host, port, use_tls, is_local, mut host_header, base_path) =
-            if let Some(parsed) = &route.parsed_upstream {
-                (
-                    parsed.host.clone(),
-                    parsed.port,
-                    parsed.use_tls,
-                    parsed.is_local,
-                    parsed
-                        .host_header
-                        .as_ref()
-                        .and_then(|hv| hv.to_str().ok())
-                        .map(|s| s.to_string()),
-                    parsed.base_path.clone(),
-                )
-            } else {
-                let (h, p, tls) = Self::parse_upstream(route)?;
-                let is_local = Self::is_local_upstream(&h);
-                let parsed_url = Url::parse(&route.upstream.url).ok();
-                let hh = parsed_url.as_ref().and_then(|u| {
-                    u.host_str().map(|hs| match u.port() {
-                        Some(explicit_port) => format!("{}:{}", hs, explicit_port),
-                        None => hs.to_string(),
-                    })
-                });
-                let bp = parsed_url.and_then(|u| {
-                    let up = u.path();
-                    if !up.is_empty() && up != "/" {
-                        Some(up.to_string())
-                    } else {
-                        None
-                    }
-                });
-                (h, p, tls, is_local, hh, bp)
-            };
+            Self::resolve_h2_upstream_parts(route)?;
 
         let req_header = v2.req_header();
         let rewritten_uri = if route.rewrite_regex.is_some() || route.rewrite_query_regex.is_some() {
@@ -1803,7 +1827,7 @@ impl ProxyService {
             }
         }
 
-        let authority_str = host_header.unwrap_or_else(|| format!("{}:{}", host, port));
+        let authority_str = Self::format_h2_authority(host_header, &host, port);
         let authority =
             http::uri::Authority::try_from(authority_str.as_str()).map_err(|e| {
                 error!("Invalid upstream authority '{}': {}", authority_str, e);
@@ -2172,6 +2196,9 @@ mod tests {
             upstream: UpstreamConfig {
                 url: "http://[::1]:18080/api".to_string(),
                 protocol: Protocol::Http,
+                max_h2_streams: None,
+                h2_stream_window_size: None,
+                h2_connection_window_size: None,
             },
             headers: Default::default(),
             hide_headers: Default::default(),
@@ -2210,6 +2237,26 @@ mod tests {
         assert_eq!(
             peer_preparsed.address().to_string(),
             "[::1]:18080"
+        );
+
+        // Verify H2 fast-path upstream parts and bracketed IPv6 authority fallback
+        let (h2_host, h2_port, _tls, h2_local, hh, bp) =
+            ProxyService::resolve_h2_upstream_parts(&route).unwrap();
+        assert_eq!(h2_host, "::1");
+        assert_eq!(h2_port, 18080);
+        assert!(h2_local);
+        assert_eq!(bp.as_deref(), Some("/api"));
+        assert_eq!(
+            ProxyService::format_h2_authority(hh, &h2_host, h2_port),
+            "[::1]:18080"
+        );
+        assert_eq!(
+            ProxyService::format_h2_authority(None, "::1", 18080),
+            "[::1]:18080"
+        );
+        assert_eq!(
+            ProxyService::format_h2_authority(None, "::ffff:127.0.0.1", 8080),
+            "[::ffff:127.0.0.1]:8080"
         );
     }
 }

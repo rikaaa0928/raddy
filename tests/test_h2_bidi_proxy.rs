@@ -660,3 +660,105 @@ routes:
 
     drop(shutdown_tx);
 }
+
+#[tokio::test]
+async fn test_h2_bidi_ipv6_loopback_upstream() {
+    let _ = env_logger::builder().is_test(true).try_init();
+
+    let Ok(upstream_listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+        // Container/environment without IPv6 loopback enabled
+        return;
+    };
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = upstream_listener.accept().await {
+            let _ = socket.set_nodelay(true);
+            tokio::spawn(async move {
+                if let Ok(mut conn) = h2::server::Builder::new().handshake(socket).await {
+                    while let Some(Ok((req, mut respond))) = conn.accept().await {
+                        let authority = req.uri().authority().map(|a| a.to_string()).unwrap_or_default();
+                        let path = req.uri().path().to_string();
+                        tokio::spawn(async move {
+                            let mut recv = req.into_body();
+                            let mut echoed = Vec::new();
+                            while let Some(Ok(chunk)) = recv.data().await {
+                                let len = chunk.len();
+                                echoed.extend_from_slice(&chunk);
+                                let _ = recv.flow_control().release_capacity(len);
+                            }
+                            let resp = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .header("x-upstream-authority", authority)
+                                .header("x-upstream-path", path)
+                                .body(())
+                                .unwrap();
+                            let mut send = respond.send_response(resp, false).unwrap();
+                            send.send_data(Bytes::from(echoed), false).unwrap();
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", "0".parse().unwrap());
+                            send.send_trailers(trailers).unwrap();
+                        });
+                    }
+                }
+            });
+        }
+    });
+
+    let yaml = format!(
+        r#"
+listen:
+  address: "127.0.0.1"
+routes:
+  - host: "v6.example.com"
+    upstream:
+      url: "http://[::1]:{}/v6"
+      protocol: grpc
+"#,
+        upstream_addr.port()
+    );
+    let config: Arc<raddy::config::Config> = Arc::new(serde_yaml::from_str(&yaml).unwrap());
+    let (proxy_addr, shutdown_tx) = spawn_raddy_h2c_proxy(config, false).await;
+
+    let tcp = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+    let _ = tcp.set_nodelay(true);
+    let (mut client, conn) = h2::client::Builder::new().handshake(tcp).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let req = http::Request::builder()
+        .method("POST")
+        .uri("http://v6.example.com/Echo")
+        .header("content-type", "application/grpc")
+        .body(())
+        .unwrap();
+    let (resp_fut, mut send) = client.send_request(req, false).unwrap();
+    send.send_data(Bytes::from_static(b"hello-v6"), true).unwrap();
+
+    let resp = resp_fut.await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(
+        resp.headers()
+            .get("x-upstream-authority")
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("[::1]:{}", upstream_addr.port()).as_str())
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-upstream-path")
+            .and_then(|v| v.to_str().ok()),
+        Some("/v6/Echo")
+    );
+    let mut body = resp.into_body();
+    let mut got = Vec::new();
+    while let Some(c) = body.data().await {
+        got.extend_from_slice(&c.unwrap());
+    }
+    assert_eq!(&got, b"hello-v6");
+    let tr = body.trailers().await.unwrap().unwrap();
+    assert_eq!(tr.get("grpc-status").and_then(|v| v.to_str().ok()), Some("0"));
+
+    drop(shutdown_tx);
+}
