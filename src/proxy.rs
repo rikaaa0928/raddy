@@ -1385,8 +1385,22 @@ async fn forward_h2_req_to_upstream(
             }
             let want = chunk.len();
             upstream_send.reserve_capacity(want);
-            match std::future::poll_fn(|cx| upstream_send.poll_capacity(cx)).await {
-                Some(Ok(cap)) if cap > 0 => {
+            let event = std::future::poll_fn(|cx| {
+                if let std::task::Poll::Ready(_) = upstream_send.poll_reset(cx) {
+                    return std::task::Poll::Ready(CapOrReset::Reset);
+                }
+                match upstream_send.poll_capacity(cx) {
+                    std::task::Poll::Ready(cap) => std::task::Poll::Ready(CapOrReset::Cap(cap)),
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                }
+            })
+            .await;
+            match event {
+                CapOrReset::Reset => {
+                    debug!("Upstream H2 send stream reset during capacity wait");
+                    return ReqForwardOutcome::UpstreamWriteClosed;
+                }
+                CapOrReset::Cap(Some(Ok(cap))) if cap > 0 => {
                     let to_send = chunk.split_to(want.min(cap));
                     let remove = chunk.is_empty();
                     if let Err(e) = upstream_send.send_data(to_send, false) {
@@ -1397,12 +1411,12 @@ async fn forward_h2_req_to_upstream(
                         *pending_chunk = None;
                     }
                 }
-                Some(Ok(_)) => {}
-                Some(Err(e)) => {
+                CapOrReset::Cap(Some(Ok(_))) => {}
+                CapOrReset::Cap(Some(Err(e))) => {
                     debug!("Upstream H2 poll_capacity error: {}", e);
                     return ReqForwardOutcome::UpstreamWriteClosed;
                 }
-                None => {
+                CapOrReset::Cap(None) => {
                     debug!("Upstream H2 send stream closed");
                     return ReqForwardOutcome::UpstreamWriteClosed;
                 }
@@ -1410,7 +1424,16 @@ async fn forward_h2_req_to_upstream(
             continue;
         }
 
-        match v2.read_body_bytes().await {
+        let body_res = tokio::select! {
+            biased;
+            reset_res = std::future::poll_fn(|cx| upstream_send.poll_reset(cx)) => {
+                debug!("Upstream H2 send stream reset while awaiting downstream body: {:?}", reset_res);
+                return ReqForwardOutcome::UpstreamWriteClosed;
+            }
+            res = v2.read_body_bytes() => res,
+        };
+
+        match body_res {
             Ok(Some(bytes)) => {
                 if !bytes.is_empty() {
                     *pending_chunk = Some(bytes);
@@ -1961,8 +1984,11 @@ impl ProxyService {
             .map_err(|e| e.into_down())?;
 
         if resp_eos {
-            if !req_done {
-                upstream_send.send_reset(h2::Reason::NO_ERROR);
+            // Do NOT send RST_STREAM(NO_ERROR) when upstream already closed only the response side
+            // (e.g. reverse tunnels where upstream finishes responding while still draining request data).
+            // If upstream stopped reading the request side, `upstream_send.poll_reset()` resolves immediately.
+            if !req_done && !upstream_write_closed {
+                let _ = forward_h2_req_to_upstream(v2, &mut upstream_send, &mut pending_chunk).await;
             }
             drop(stream_guard);
             return Ok(());
@@ -1979,7 +2005,6 @@ impl ProxyService {
         // Phase 2: true disjoint full-duplex streaming (`&mut v2` + `upstream_send` vs `recv_body` + `downstream_send`).
         let cancel_upload = Notify::new();
         let cancel_resp = Notify::new();
-        let resp_clean = AtomicBool::new(false);
         let read_timeout = self.config.timeouts.upstream_read_secs.map(Duration::from_secs);
         let write_timeout = self.config.timeouts.upstream_write_secs.map(Duration::from_secs);
 
@@ -1990,11 +2015,7 @@ impl ProxyService {
             tokio::select! {
                 biased;
                 _ = cancel_upload.notified() => {
-                    if resp_clean.load(Ordering::Acquire) {
-                        upstream_send.send_reset(h2::Reason::NO_ERROR);
-                    } else {
-                        upstream_send.send_reset(h2::Reason::CANCEL);
-                    }
+                    upstream_send.send_reset(h2::Reason::CANCEL);
                 }
                 outcome = forward_h2_req_to_upstream(v2, &mut upstream_send, &mut pending_chunk) => {
                     match outcome {
@@ -2019,8 +2040,11 @@ impl ProxyService {
                     read_timeout,
                     write_timeout,
                 ) => {
-                    resp_clean.store(clean, Ordering::Release);
-                    cancel_upload.notify_one();
+                    // Only abort upload when response failed/aborted; on clean response EOF,
+                    // preserve RFC 9113 half-closed request forwarding until client EOF or upstream RST.
+                    if !clean {
+                        cancel_upload.notify_one();
+                    }
                 }
             }
         };

@@ -556,6 +556,11 @@ async fn send_h3_error(
     }
 }
 
+enum H2CapOrReset {
+    Reset,
+    Cap(Option<Result<usize, h2::Error>>),
+}
+
 async fn send_h2_data_with_flow_control(
     h2_send: &mut h2::SendStream<Bytes>,
     mut data: Bytes,
@@ -567,16 +572,27 @@ async fn send_h2_data_with_flow_control(
     while !data.is_empty() {
         let want = data.len();
         h2_send.reserve_capacity(want);
-        match std::future::poll_fn(|cx| h2_send.poll_capacity(cx)).await {
-            Some(Ok(cap)) => {
+        let ev = std::future::poll_fn(|cx| {
+            if let std::task::Poll::Ready(_) = h2_send.poll_reset(cx) {
+                return std::task::Poll::Ready(H2CapOrReset::Reset);
+            }
+            match h2_send.poll_capacity(cx) {
+                std::task::Poll::Ready(cap) => std::task::Poll::Ready(H2CapOrReset::Cap(cap)),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        })
+        .await;
+        match ev {
+            H2CapOrReset::Reset | H2CapOrReset::Cap(None) => {
+                return Err(h2::Reason::CANCEL.into());
+            }
+            H2CapOrReset::Cap(Some(Ok(cap))) if cap > 0 => {
                 let to_send = data.split_to(want.min(cap));
                 let is_last = data.is_empty() && end_of_stream;
                 h2_send.send_data(to_send, is_last)?;
             }
-            Some(Err(e)) => return Err(e),
-            None => {
-                return Err(h2::Reason::CANCEL.into());
-            }
+            H2CapOrReset::Cap(Some(Ok(_))) => {}
+            H2CapOrReset::Cap(Some(Err(e))) => return Err(e),
         }
     }
     Ok(())
@@ -605,7 +621,18 @@ async fn forward_h3_req_to_h2(
     }
 
     loop {
-        match h3_recv.recv_data().await {
+        let recv_res = tokio::select! {
+            biased;
+            reset_res = std::future::poll_fn(|cx| h2_send_stream.poll_reset(cx)) => {
+                debug!(
+                    "Local H2 send stream reset while reading H3 request for {}: {:?}",
+                    client_addr, reset_res
+                );
+                return ReqForwardOutcome::UpstreamWriteClosed;
+            }
+            res = h3_recv.recv_data() => res,
+        };
+        match recv_res {
             Ok(Some(mut buf)) => {
                 let len = buf.remaining();
                 if len > 0 {
@@ -964,19 +991,13 @@ async fn handle_h3_stream(
 
     let cancel_upload = Notify::new();
     let cancel_resp = Notify::new();
-    let resp_clean = std::sync::atomic::AtomicBool::new(false);
 
     let req_fut = async {
         tokio::select! {
             biased;
             _ = cancel_upload.notified() => {
-                if resp_clean.load(Ordering::Acquire) {
-                    h2_send_stream.send_reset(h2::Reason::NO_ERROR);
-                    h3_recv.stop_sending(h3::error::Code::H3_NO_ERROR);
-                } else {
-                    h2_send_stream.send_reset(h2::Reason::CANCEL);
-                    h3_recv.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
-                }
+                h2_send_stream.send_reset(h2::Reason::CANCEL);
+                h3_recv.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
             }
             outcome = forward_h3_req_to_h2(
                 &mut h3_recv,
@@ -1004,8 +1025,9 @@ async fn handle_h3_stream(
                 h3_send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
             }
             clean = forward_h2_resp_to_h3(response_fut, &mut h3_send, client_addr) => {
-                resp_clean.store(clean, Ordering::Release);
-                cancel_upload.notify_one();
+                if !clean {
+                    cancel_upload.notify_one();
+                }
             }
         }
     };

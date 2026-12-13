@@ -433,3 +433,230 @@ routes:
 
     drop(shutdown_tx);
 }
+
+#[tokio::test]
+async fn test_h2_bidi_half_close_response_before_request_eof() {
+    let _ = env_logger::builder().is_test(true).try_init();
+
+    // Simulates rev_grpc: upstream finishes response (END_STREAM + trailers or headers-only EOS)
+    // FIRST, while keeping request RecvStream open to receive the remaining MiBs from downstream.
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    let case1_bytes = Arc::new(AtomicUsize::new(0));
+    let case1_done = Arc::new(Notify::new());
+    let case2_bytes = Arc::new(AtomicUsize::new(0));
+    let case2_done = Arc::new(Notify::new());
+
+    let c1_bytes_srv = Arc::clone(&case1_bytes);
+    let c1_done_srv = Arc::clone(&case1_done);
+    let c2_bytes_srv = Arc::clone(&case2_bytes);
+    let c2_done_srv = Arc::clone(&case2_done);
+
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = upstream_listener.accept().await {
+            let _ = socket.set_nodelay(true);
+            let c1_b = Arc::clone(&c1_bytes_srv);
+            let c1_d = Arc::clone(&c1_done_srv);
+            let c2_b = Arc::clone(&c2_bytes_srv);
+            let c2_d = Arc::clone(&c2_done_srv);
+            tokio::spawn(async move {
+                let mut builder = h2::server::Builder::new();
+                builder
+                    .initial_window_size(8 * 1024 * 1024)
+                    .initial_connection_window_size(32 * 1024 * 1024);
+                if let Ok(mut conn) = builder.handshake(socket).await {
+                    while let Some(Ok((req, mut respond))) = conn.accept().await {
+                        let path = req.uri().path().to_string();
+                        let c1_b = Arc::clone(&c1_b);
+                        let c1_d = Arc::clone(&c1_d);
+                        let c2_b = Arc::clone(&c2_b);
+                        let c2_d = Arc::clone(&c2_d);
+                        tokio::spawn(async move {
+                            match path.as_str() {
+                                "/half-close-with-trailers" => {
+                                    // Immediately send response body + END_STREAM trailers BEFORE draining request
+                                    let resp = http::Response::builder()
+                                        .status(200)
+                                        .header("content-type", "application/grpc")
+                                        .body(())
+                                        .unwrap();
+                                    let mut send = respond.send_response(resp, false).unwrap();
+                                    send.send_data(Bytes::from_static(b"resp-first"), false)
+                                        .unwrap();
+                                    let mut trailers = http::HeaderMap::new();
+                                    trailers.insert("grpc-status", "0".parse().unwrap());
+                                    send.send_trailers(trailers).unwrap();
+
+                                    // Now keep draining remaining 8 MiB from request RecvStream
+                                    let mut recv = req.into_body();
+                                    while let Some(item) = recv.data().await {
+                                        let chunk = item.expect("upstream request stream must not be reset on clean response EOF");
+                                        let len = chunk.len();
+                                        c1_b.fetch_add(len, Ordering::AcqRel);
+                                        let _ = recv.flow_control().release_capacity(len);
+                                    }
+                                    c1_d.notify_waiters();
+                                }
+                                "/half-close-headers-eos" => {
+                                    // Send headers with END_STREAM immediately (`resp_eos = true`)
+                                    let resp = http::Response::builder()
+                                        .status(200)
+                                        .header("content-type", "application/grpc")
+                                        .header("grpc-status", "0")
+                                        .body(())
+                                        .unwrap();
+                                    let _ = respond.send_response(resp, true).unwrap();
+
+                                    // Keep draining remaining 2 MiB from request RecvStream
+                                    let mut recv = req.into_body();
+                                    while let Some(item) = recv.data().await {
+                                        let chunk = item.expect("upstream request stream must not be reset after headers-only EOS");
+                                        let len = chunk.len();
+                                        c2_b.fetch_add(len, Ordering::AcqRel);
+                                        let _ = recv.flow_control().release_capacity(len);
+                                    }
+                                    c2_d.notify_waiters();
+                                }
+                                _ => {
+                                    // Normal server ignoring request body: drops RecvStream -> sends RST_STREAM(NO_ERROR)
+                                    drop(req);
+                                    let resp = http::Response::builder().status(200).body(()).unwrap();
+                                    let mut send = respond.send_response(resp, false).unwrap();
+                                    send.send_data(Bytes::from_static(b"ignored-req"), true)
+                                        .unwrap();
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+        }
+    });
+
+    let yaml = format!(
+        r#"
+listen:
+  address: "127.0.0.1"
+routes:
+  - host: "rev.example.com"
+    upstream:
+      url: "http://{upstream_addr}"
+      protocol: grpc
+"#
+    );
+    let config: Arc<raddy::config::Config> = Arc::new(serde_yaml::from_str(&yaml).unwrap());
+    let (proxy_addr, shutdown_tx) = spawn_raddy_h2c_proxy(config, false).await;
+
+    let tcp = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+    let _ = tcp.set_nodelay(true);
+    let (mut client, conn) = h2::client::Builder::new()
+        .initial_window_size(8 * 1024 * 1024)
+        .initial_connection_window_size(32 * 1024 * 1024)
+        .handshake(tcp)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    // Case 1: Client receives full response + END_STREAM trailers FIRST, THEN sends 8 MiB tail!
+    let req1 = http::Request::builder()
+        .method("POST")
+        .uri("http://rev.example.com/half-close-with-trailers")
+        .header("content-type", "application/grpc")
+        .body(())
+        .unwrap();
+    let (resp_fut1, mut send1) = client.send_request(req1, false).unwrap();
+    let resp1 = resp_fut1.await.unwrap();
+    assert_eq!(resp1.status().as_u16(), 200);
+    let mut body1 = resp1.into_body();
+    let mut resp_bytes = Vec::new();
+    while let Some(c) = body1.data().await {
+        let c = c.unwrap();
+        resp_bytes.extend_from_slice(&c);
+        let _ = body1.flow_control().release_capacity(c.len());
+    }
+    assert_eq!(&resp_bytes, b"resp-first");
+    let tr1 = body1.trailers().await.unwrap().unwrap();
+    assert_eq!(tr1.get("grpc-status").and_then(|v| v.to_str().ok()), Some("0"));
+
+    const TAIL1_BYTES: usize = 8 * 1024 * 1024;
+    let chunk64 = Bytes::from(vec![0xCDu8; 64 * 1024]);
+    for _ in 0..(TAIL1_BYTES / (64 * 1024)) {
+        let mut rem = chunk64.clone();
+        while !rem.is_empty() {
+            let want = rem.len();
+            send1.reserve_capacity(want);
+            let cap = std::future::poll_fn(|cx| send1.poll_capacity(cx))
+                .await
+                .unwrap()
+                .unwrap();
+            let p = rem.split_to(want.min(cap));
+            send1.send_data(p, false).unwrap();
+        }
+    }
+    send1.send_data(Bytes::new(), true).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), case1_done.notified())
+        .await
+        .expect("case 1 half-closed tail upload must finish");
+    assert_eq!(case1_bytes.load(Ordering::Acquire), TAIL1_BYTES);
+
+    // Case 2: Client receives headers-only END_STREAM FIRST, THEN sends 2 MiB tail!
+    let req2 = http::Request::builder()
+        .method("POST")
+        .uri("http://rev.example.com/half-close-headers-eos")
+        .header("content-type", "application/grpc")
+        .body(())
+        .unwrap();
+    let (resp_fut2, mut send2) = client.send_request(req2, false).unwrap();
+    let resp2 = resp_fut2.await.unwrap();
+    assert_eq!(resp2.status().as_u16(), 200);
+    let mut body2 = resp2.into_body();
+    assert!(body2.data().await.is_none());
+
+    const TAIL2_BYTES: usize = 2 * 1024 * 1024;
+    for _ in 0..(TAIL2_BYTES / (64 * 1024)) {
+        let mut rem = chunk64.clone();
+        while !rem.is_empty() {
+            let want = rem.len();
+            send2.reserve_capacity(want);
+            let cap = std::future::poll_fn(|cx| send2.poll_capacity(cx))
+                .await
+                .unwrap()
+                .unwrap();
+            let p = rem.split_to(want.min(cap));
+            send2.send_data(p, false).unwrap();
+        }
+    }
+    send2.send_data(Bytes::new(), true).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), case2_done.notified())
+        .await
+        .expect("case 2 headers-eos tail upload must finish");
+    assert_eq!(case2_bytes.load(Ordering::Acquire), TAIL2_BYTES);
+
+    // Case 3: Upstream drops request stream (`RST_STREAM(NO_ERROR)`): client gets prompt reset without leak
+    let req3 = http::Request::builder()
+        .method("POST")
+        .uri("http://rev.example.com/drop-req")
+        .header("content-type", "application/grpc")
+        .body(())
+        .unwrap();
+    let (resp_fut3, mut send3) = client.send_request(req3, false).unwrap();
+    let resp3 = resp_fut3.await.unwrap();
+    assert_eq!(resp3.status().as_u16(), 200);
+    let mut body3 = resp3.into_body();
+    while let Some(c) = body3.data().await {
+        let c = c.unwrap();
+        let _ = body3.flow_control().release_capacity(c.len());
+    }
+    let reset_reason = tokio::time::timeout(
+        Duration::from_secs(2),
+        std::future::poll_fn(|cx| send3.poll_reset(cx)),
+    )
+    .await
+    .expect("downstream send stream should observe reset when upstream drops request");
+    assert!(reset_reason.is_ok());
+
+    drop(shutdown_tx);
+}
