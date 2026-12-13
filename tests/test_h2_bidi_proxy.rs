@@ -762,3 +762,152 @@ routes:
 
     drop(shutdown_tx);
 }
+
+#[tokio::test]
+async fn test_h2_bidi_phase1_response_header_timeout_returns_504() {
+    let _ = env_logger::builder().is_test(true).try_init();
+
+    // Upstream H2c server accepts stream and holds it open without sending response headers
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let (hold_tx, mut hold_rx) = tokio::sync::oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        let (sock, _) = upstream_listener.accept().await.unwrap();
+        let mut h2_conn = h2::server::handshake(sock).await.unwrap();
+        let mut kept = Vec::new();
+        loop {
+            tokio::select! {
+                _ = &mut hold_rx => break,
+                res = h2_conn.accept() => {
+                    match res {
+                        Some(Ok((req, respond))) => kept.push((req, respond)),
+                        _ => break,
+                    }
+                }
+            }
+        }
+    });
+
+    let yaml = format!(
+        r#"
+listen:
+  address: "127.0.0.1"
+timeouts:
+  upstream_read_secs: 1
+routes:
+  - host: "slowhdr.example.com"
+    upstream:
+      url: "http://127.0.0.1:{}"
+      protocol: h2c
+"#,
+        upstream_addr.port()
+    );
+    let config: Arc<raddy::config::Config> = Arc::new(serde_yaml::from_str(&yaml).unwrap());
+    let (proxy_addr, shutdown_tx) = spawn_raddy_h2c_proxy(config, false).await;
+
+    let tcp = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+    let (mut client, conn) = h2::client::Builder::new()
+        .handshake::<_, Bytes>(tcp)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let req = http::Request::builder()
+        .method("POST")
+        .uri("http://slowhdr.example.com/stall")
+        .body(())
+        .unwrap();
+    let (resp_fut, _send) = client.send_request(req, false).unwrap();
+
+    let resp = tokio::time::timeout(Duration::from_secs(4), resp_fut)
+        .await
+        .expect("Phase 1 timeout should promptly return 504")
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 504);
+
+    let _ = hold_tx.send(());
+    drop(shutdown_tx);
+}
+
+#[tokio::test]
+async fn test_http1_upstream_with_grpc_content_type_does_not_force_h2c() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _ = env_logger::builder().is_test(true).try_init();
+
+    // Plain HTTP/1.1-only backend (would fail if raddy sent an h2c PRI preface)
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = upstream_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf);
+                assert!(
+                    text.starts_with("POST /rpc HTTP/1.1"),
+                    "expected HTTP/1.1 request, got: {text}"
+                );
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nh1-grpc";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let yaml = format!(
+        r#"
+listen:
+  address: "127.0.0.1"
+routes:
+  - host: "grpcweb.example.com"
+    upstream:
+      url: "http://127.0.0.1:{}"
+      protocol: http
+"#,
+        upstream_addr.port()
+    );
+    let config: Arc<raddy::config::Config> = Arc::new(serde_yaml::from_str(&yaml).unwrap());
+    let (proxy_addr, shutdown_tx) = spawn_raddy_h2c_proxy(config, false).await;
+
+    let tcp = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+    let (mut client, conn) = h2::client::Builder::new()
+        .handshake::<_, Bytes>(tcp)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let req = http::Request::builder()
+        .method("POST")
+        .uri("http://grpcweb.example.com/rpc")
+        .header("content-type", "application/grpc-web+proto")
+        .body(())
+        .unwrap();
+    let (resp_fut, _send) = client.send_request(req, true).unwrap();
+
+    let resp = resp_fut.await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let mut body = resp.into_body();
+    let mut got = Vec::new();
+    while let Some(c) = body.data().await {
+        got.extend_from_slice(&c.unwrap());
+    }
+    assert_eq!(&got, b"h1-grpc");
+
+    drop(shutdown_tx);
+}

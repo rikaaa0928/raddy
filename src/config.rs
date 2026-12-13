@@ -688,7 +688,7 @@ impl Config {
         if let Some(port) = self.listen.http_port.or(self.listen.port) {
             let loopback_host = match self.listen.address.as_str() {
                 "0.0.0.0" | "127.0.0.1" => Some("127.0.0.1"),
-                "::" | "::1" => Some("[::1]"),
+                "::" | "::1" | "[::]" | "[::1]" => Some("[::1]"),
                 _ => None,
             };
             if let Some(host) = loopback_host {
@@ -1272,5 +1272,27 @@ routes:
         assert_eq!(config3.http3_port(), Some(9443));
         assert_eq!(config3.http3_addr(), Some("127.0.0.1:9443".to_string()));
         assert_eq!(config3.h2_target(), Some(("127.0.0.1:8080".to_string(), false)));
+
+        let yaml4 = r#"
+listen:
+  address: "[::]"
+  http_port: 80
+  https_port: 443
+  http3: true
+  tls:
+    - domains: ["example.com"]
+      source:
+        type: file
+        cert_path: "cert.pem"
+        key_path: "key.pem"
+routes:
+  - host: "example.com"
+    upstream:
+      url: "http://127.0.0.1:54321"
+      protocol: h2c
+"#;
+        let config4: Config = serde_yaml::from_str(yaml4).unwrap();
+        assert_eq!(config4.http3_addr(), Some("[::]:443".to_string()));
+        assert_eq!(config4.h2_target(), Some(("[::1]:80".to_string(), false)));
     }
 }

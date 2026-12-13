@@ -402,12 +402,7 @@ impl ProxyHttp for ProxyService {
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
                     || route.upstream.protocol.is_websocket();
-                let is_http2_upstream = req_header
-                    .headers
-                    .get("content-type")
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(|v| v.starts_with("application/grpc"))
-                    || route.upstream.protocol.is_http2();
+                let is_http2_upstream = Self::should_use_h2_upstream(req_header, route);
 
                 if is_http2_upstream && !is_websocket {
                     ctx.is_websocket = false;
@@ -449,14 +444,9 @@ impl ProxyHttp for ProxyService {
             .unwrap_or(false)
             || route.upstream.protocol.is_websocket();
 
-        // Use HTTP/2 upstream for explicit h2/h2c/grpc protocols, or detected gRPC requests.
-        let is_http2_upstream = req_header
-            .headers
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v.starts_with("application/grpc"))
-            .unwrap_or(false)
-            || route.upstream.protocol.is_http2();
+        // Use HTTP/2 upstream for explicit h2/h2c/grpc protocols, or detected gRPC over HTTPS.
+        // Do not force cleartext h2c onto `protocol: http` backends when receiving gRPC content types.
+        let is_http2_upstream = Self::should_use_h2_upstream(req_header, route);
 
         ctx.is_websocket = is_websocket;
         ctx.is_http2_upstream = is_http2_upstream;
@@ -1353,15 +1343,13 @@ async fn drive_h2_upstream_conn<S>(
             _ = idle_tick.tick(), if idle_timeout_ms > 0 => {
                 let elapsed = PooledH2Conn::now_epoch_ms()
                     .saturating_sub(last_used_ms.load(Ordering::Relaxed));
-                if elapsed >= idle_timeout_ms {
-                    alive.store(false, Ordering::Release);
+                if elapsed >= idle_timeout_ms && active_streams.load(Ordering::Acquire) == 0 {
                     if active_streams
                         .compare_exchange(0, usize::MAX, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                     {
+                        alive.store(false, Ordering::Release);
                         break;
-                    } else {
-                        alive.store(true, Ordering::Release);
                     }
                 }
             }
@@ -1618,6 +1606,21 @@ async fn forward_upstream_h2_resp_to_downstream(
 }
 
 impl ProxyService {
+    #[inline]
+    fn should_use_h2_upstream(req_header: &RequestHeader, route: &RouteConfig) -> bool {
+        if route.upstream.protocol.is_http2() {
+            return true;
+        }
+        if matches!(route.upstream.protocol, Protocol::Https) {
+            return req_header
+                .headers
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("application/grpc"));
+        }
+        false
+    }
+
     #[inline]
     fn format_h2_authority(host_header: Option<String>, host: &str, port: u16) -> String {
         host_header.unwrap_or_else(|| {
@@ -1904,6 +1907,15 @@ impl ProxyService {
             .map_err(|e| e.into_down())
     }
 
+    fn write_h2_gateway_timeout(
+        v2: &mut pingora::protocols::http::v2::server::HttpSession,
+    ) -> Result<(), Box<pingora::Error>> {
+        let mut hdr = pingora::http::ResponseHeader::build(504, Some(2))?;
+        hdr.insert_header("content-type", "text/plain; charset=utf-8")?;
+        v2.write_response_header(Box::new(hdr), true)
+            .map_err(|e| e.into_down())
+    }
+
     async fn handle_h2_bidi_proxy(
         &self,
         session: &mut Session,
@@ -1934,10 +1946,22 @@ impl ProxyService {
         let mut pending_chunk: Option<Bytes> = None;
         let mut req_done = req_empty;
         let mut upstream_write_closed = false;
-        let mut downstream_aborted = false;
+        let read_timeout = self.config.timeouts.upstream_read_secs.map(Duration::from_secs);
 
-        let upstream_resp_res = if req_done {
-            Some(response_fut.await)
+        enum Phase1Outcome {
+            Response(Result<http::Response<h2::RecvStream>, h2::Error>),
+            TimedOut,
+            DownstreamAborted,
+        }
+
+        let phase1 = if req_done {
+            match read_timeout {
+                Some(t) => match tokio::time::timeout(t, response_fut).await {
+                    Ok(res) => Phase1Outcome::Response(res),
+                    Err(_) => Phase1Outcome::TimedOut,
+                },
+                None => Phase1Outcome::Response(response_fut.await),
+            }
         } else {
             tokio::pin!(response_fut);
             let mut upload_fut = std::pin::pin!(forward_h2_req_to_upstream(
@@ -1945,10 +1969,15 @@ impl ProxyService {
                 &mut upstream_send,
                 &mut pending_chunk,
             ));
+            let has_read_timeout = read_timeout.is_some();
+            let header_sleep =
+                tokio::time::sleep(read_timeout.unwrap_or_else(|| Duration::from_secs(3600)));
+            tokio::pin!(header_sleep);
             loop {
                 tokio::select! {
                     biased;
-                    res = &mut response_fut => break Some(res),
+                    res = &mut response_fut => break Phase1Outcome::Response(res),
+                    _ = &mut header_sleep, if has_read_timeout => break Phase1Outcome::TimedOut,
                     outcome = &mut upload_fut, if !req_done => {
                         req_done = true;
                         match outcome {
@@ -1957,8 +1986,7 @@ impl ProxyService {
                                 upstream_write_closed = true;
                             }
                             ReqForwardOutcome::DownstreamAborted => {
-                                downstream_aborted = true;
-                                break None;
+                                break Phase1Outcome::DownstreamAborted;
                             }
                         }
                     }
@@ -1966,15 +1994,9 @@ impl ProxyService {
             }
         };
 
-        if downstream_aborted {
-            v2.shutdown_with_reason(h2::Reason::CANCEL);
-            drop(stream_guard);
-            return Ok(());
-        }
-
-        let upstream_resp = match upstream_resp_res {
-            Some(Ok(resp)) => resp,
-            Some(Err(e)) => {
+        let upstream_resp = match phase1 {
+            Phase1Outcome::Response(Ok(resp)) => resp,
+            Phase1Outcome::Response(Err(e)) => {
                 debug!("Upstream H2 response future failed: {}", e);
                 if !req_done {
                     upstream_send.send_reset(h2::Reason::CANCEL);
@@ -1982,7 +2004,19 @@ impl ProxyService {
                 drop(stream_guard);
                 return Self::write_h2_bad_gateway(v2);
             }
-            None => {
+            Phase1Outcome::TimedOut => {
+                warn!(
+                    "Upstream H2 response header timeout from {}:{}",
+                    spec.key.host, spec.key.port
+                );
+                if !req_done {
+                    upstream_send.send_reset(h2::Reason::CANCEL);
+                }
+                drop(stream_guard);
+                return Self::write_h2_gateway_timeout(v2);
+            }
+            Phase1Outcome::DownstreamAborted => {
+                v2.shutdown_with_reason(h2::Reason::CANCEL);
                 drop(stream_guard);
                 return Ok(());
             }
@@ -2258,5 +2292,98 @@ mod tests {
             ProxyService::format_h2_authority(None, "::ffff:127.0.0.1", 8080),
             "[::ffff:127.0.0.1]:8080"
         );
+    }
+
+    #[test]
+    fn test_should_use_h2_upstream_only_forces_grpc_on_https_or_h2_protocols() {
+        let mut req = RequestHeader::build("POST", b"/svc/Method", None).unwrap();
+        req.insert_header("content-type", "application/grpc-web+proto")
+            .unwrap();
+
+        let make_route = |protocol: Protocol| RouteConfig {
+            hosts: None,
+            path_prefix: None,
+            upstream: UpstreamConfig {
+                url: "http://127.0.0.1:8080".to_string(),
+                protocol,
+                max_h2_streams: None,
+                h2_stream_window_size: None,
+                h2_connection_window_size: None,
+            },
+            headers: Default::default(),
+            hide_headers: Default::default(),
+            force_https_redirect: None,
+            rewrite: None,
+            rewrite_regex: None,
+            rewrite_query: None,
+            rewrite_query_regex: None,
+            parsed_upstream: None,
+            compiled_headers: Vec::new(),
+            compiled_hide_headers: Vec::new(),
+        };
+
+        assert!(!ProxyService::should_use_h2_upstream(
+            &req,
+            &make_route(Protocol::Http)
+        ));
+        assert!(ProxyService::should_use_h2_upstream(
+            &req,
+            &make_route(Protocol::Https)
+        ));
+        assert!(ProxyService::should_use_h2_upstream(
+            &req,
+            &make_route(Protocol::H2c)
+        ));
+        assert!(ProxyService::should_use_h2_upstream(
+            &req,
+            &make_route(Protocol::Grpc)
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_drive_h2_upstream_conn_does_not_flicker_alive_while_active() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut conn = h2::server::handshake(sock).await.unwrap();
+            while let Some(Ok((_req, _respond))) = conn.accept().await {}
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (_sender, conn) = h2::client::handshake(tcp).await.unwrap();
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let active_streams = Arc::new(AtomicUsize::new(1));
+        let last_used_ms = Arc::new(AtomicU64::new(0)); // stale timestamp
+
+        let driver = tokio::spawn(drive_h2_upstream_conn(
+            conn,
+            Arc::clone(&alive),
+            Arc::clone(&active_streams),
+            Arc::clone(&last_used_ms),
+            0,
+            1, // 1s idle timeout -> tick every 1s
+        ));
+
+        // Observe across >1.5s while active_streams == 1: alive must never drop to false
+        for _ in 0..35 {
+            assert!(
+                alive.load(Ordering::Acquire),
+                "alive flickered false while active_streams == 1"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Now drop active_streams to 0 with stale last_used_ms -> driver reaps cleanly
+        active_streams.store(0, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(3), driver)
+            .await
+            .expect("idle driver should exit after active_streams drops to 0")
+            .unwrap();
+        assert!(!alive.load(Ordering::Acquire));
+
+        server.abort();
     }
 }
