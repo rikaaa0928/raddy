@@ -758,3 +758,254 @@ routes:
     drop(shutdown_tx);
     let _ = service_handle.await;
 }
+
+#[tokio::test]
+async fn test_http3_unbounded_18mib_full_duplex_bidi_no_deadlock() {
+    let _ = env_logger::builder().is_test(true).try_init();
+
+    let key_pair = KeyPair::generate().unwrap();
+    let params = CertificateParams::new(vec!["h3bidi.example.com".to_string()]).unwrap();
+    let cert = params.self_signed(&key_pair).unwrap();
+    let cert_pem = cert.pem();
+    let key_pem = key_pair.serialize_pem();
+
+    // 1. Upstream H2 gRPC echo server
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    let saw_xfp_https = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_xfp_clone = Arc::clone(&saw_xfp_https);
+
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = upstream_listener.accept().await {
+            let _ = socket.set_nodelay(true);
+            let saw_xfp = Arc::clone(&saw_xfp_clone);
+            tokio::spawn(async move {
+                let mut builder = h2::server::Builder::new();
+                builder
+                    .initial_window_size(8 * 1024 * 1024)
+                    .initial_connection_window_size(32 * 1024 * 1024)
+                    .max_frame_size(64 * 1024);
+                if let Ok(mut conn) = builder.handshake(socket).await {
+                    while let Some(Ok((req, mut respond))) = conn.accept().await {
+                        let saw_xfp = Arc::clone(&saw_xfp);
+                        tokio::spawn(async move {
+                            if req
+                                .headers()
+                                .get("x-forwarded-proto")
+                                .and_then(|v| v.to_str().ok())
+                                == Some("https")
+                            {
+                                saw_xfp.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                            let resp = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .unwrap();
+                            let mut send = respond.send_response(resp, false).unwrap();
+                            let mut recv = req.into_body();
+
+                            while let Some(Ok(mut chunk)) = recv.data().await {
+                                let len = chunk.len();
+                                while !chunk.is_empty() {
+                                    let want = chunk.len();
+                                    send.reserve_capacity(want);
+                                    match std::future::poll_fn(|cx| send.poll_capacity(cx)).await {
+                                        Some(Ok(cap)) if cap > 0 => {
+                                            let piece = chunk.split_to(want.min(cap));
+                                            if send.send_data(piece, false).is_err() {
+                                                return;
+                                            }
+                                        }
+                                        _ => return,
+                                    }
+                                }
+                                let _ = recv.flow_control().release_capacity(len);
+                            }
+
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", "0".parse().unwrap());
+                            let _ = send.send_trailers(trailers);
+                        });
+                    }
+                }
+            });
+        }
+    });
+
+    // 2. Real internal loopback h2c Pingora HttpProxy<ProxyService::new_internal_h3>
+    let yaml = format!(
+        r#"
+listen:
+  address: "127.0.0.1"
+  https_port: 8443
+  http3_port: 0
+  tls:
+    - domains: ["h3bidi.example.com"]
+      source:
+        type: file
+        cert_path: "none"
+        key_path: "none"
+routes:
+  - host: "h3bidi.example.com"
+    upstream:
+      url: "http://{upstream_addr}"
+      protocol: grpc
+"#
+    );
+    let config: Arc<raddy::config::Config> = Arc::new(serde_yaml::from_str(&yaml).unwrap());
+    let challenge_store = Arc::new(raddy::acme::ChallengeStore::new());
+    let proxy_service =
+        raddy::proxy::ProxyService::new_internal_h3(Arc::clone(&config), challenge_store);
+
+    let mut http_proxy = pingora::proxy::HttpProxy::new(
+        proxy_service,
+        Arc::new(pingora::server::configuration::ServerConf::default()),
+    );
+    http_proxy.handle_init_modules();
+    let mut srv_opts = pingora::apps::HttpServerOptions::default();
+    srv_opts.h2c = true;
+    http_proxy.server_options = Some(srv_opts);
+    let mut h2_opts = pingora::protocols::http::v2::server::default_h2_options();
+    h2_opts.initial_window_size(8 * 1024 * 1024);
+    h2_opts.initial_connection_window_size(32 * 1024 * 1024);
+    h2_opts.max_frame_size(64 * 1024);
+    h2_opts.max_concurrent_streams(512);
+    http_proxy.h2_options = Some(h2_opts);
+    let app = Arc::new(http_proxy);
+
+    let loopback_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let loopback_addr = loopback_listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let sd_rx_loop = shutdown_rx.clone();
+    tokio::spawn(async move {
+        let mut rx = sd_rx_loop.clone();
+        loop {
+            tokio::select! {
+                _ = rx.changed() => break,
+                accepted = loopback_listener.accept() => {
+                    let Ok((tcp, _)) = accepted else { break; };
+                    let _ = tcp.set_nodelay(true);
+                    let app_c = Arc::clone(&app);
+                    let sd = sd_rx_loop.clone();
+                    tokio::spawn(async move {
+                        use pingora::protocols::GetSocketDigest;
+                        use std::os::unix::io::AsRawFd;
+                        let raw_fd = tcp.as_raw_fd();
+                        let mut stream = pingora::protocols::l4::stream::Stream::from(tcp);
+                        stream.set_socket_digest(pingora::protocols::SocketDigest::from_raw_fd(raw_fd));
+                        let _ = pingora::apps::ServerApp::process_new(
+                            &app_c,
+                            Box::new(stream),
+                            &sd,
+                        )
+                        .await;
+                    });
+                }
+            }
+        }
+    });
+
+    // 3. Http3Service targeting the internal loopback h2c ProxyService
+    let cert_store = Arc::new(raddy::acme::CertStore::new());
+    cert_store.store_for_domains(
+        &["h3bidi.example.com".to_string()],
+        raddy::acme::CertKeyPair {
+            cert_pem: cert_pem.clone(),
+            key_pem,
+            expires_at: chrono::Utc::now() + chrono::Duration::days(1),
+        },
+    );
+
+    let h3_udp_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let h3_addr = h3_udp_socket.local_addr().unwrap();
+    drop(h3_udp_socket);
+
+    let h3_service = raddy::http3::Http3Service::new(
+        config,
+        cert_store,
+        h3_addr.to_string(),
+        (loopback_addr.to_string(), false),
+    )
+    .with_h2_pool_size(4);
+
+    let service_handle = tokio::spawn(async move {
+        use pingora::services::background::BackgroundService;
+        h3_service.start(shutdown_rx).await;
+    });
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // 4. Blast 18 MiB simultaneously over QUIC HTTP/3 -> loopback h2c -> handle_h2_bidi_proxy -> upstream H2
+    let client_ep = create_quinn_client_endpoint(&cert_pem);
+    let conn = client_ep
+        .connect(h3_addr, "h3bidi.example.com")
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut driver, mut send_req) = h3::client::new(h3_quinn::Connection::new(conn))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+
+    const CHUNK_SIZE: usize = 64 * 1024;
+    const CHUNKS: usize = 288; // 18 MiB
+    const TOTAL_BYTES: usize = CHUNK_SIZE * CHUNKS;
+
+    let req = http::Request::builder()
+        .method("POST")
+        .uri("https://h3bidi.example.com/Echo/Stream")
+        .header("content-type", "application/grpc")
+        .body(())
+        .unwrap();
+    let req_stream = send_req.send_request(req).await.unwrap();
+    let (mut c_send, mut c_recv) = req_stream.split();
+
+    let send_task = tokio::spawn(async move {
+        let payload = Bytes::from(vec![0x5Au8; CHUNK_SIZE]);
+        for _ in 0..CHUNKS {
+            c_send.send_data(payload.clone()).await.unwrap();
+        }
+        c_send.finish().await.unwrap();
+    });
+
+    let recv_task = tokio::spawn(async move {
+        let resp = c_recv.recv_response().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        assert!(
+            resp.headers().get("alt-svc").is_none(),
+            "internal h3 proxy should not emit alt-svc over H3"
+        );
+        let mut total = 0usize;
+        while let Some(mut chunk) = c_recv.recv_data().await.unwrap() {
+            let b = chunk.copy_to_bytes(chunk.remaining());
+            total += b.len();
+        }
+        assert_eq!(total, TOTAL_BYTES);
+        let trailers = c_recv
+            .recv_trailers()
+            .await
+            .unwrap()
+            .expect("expected grpc trailers");
+        assert_eq!(
+            trailers.get("grpc-status").and_then(|v| v.to_str().ok()),
+            Some("0")
+        );
+    });
+
+    let (sr, rr) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(send_task, recv_task)
+    })
+    .await
+    .expect("18 MiB full-duplex H3 -> loopback h2c -> H2 stream must complete without deadlock");
+    sr.unwrap();
+    rr.unwrap();
+
+    assert!(saw_xfp_https.load(std::sync::atomic::Ordering::Acquire));
+
+    drop(shutdown_tx);
+    let _ = service_handle.await;
+}

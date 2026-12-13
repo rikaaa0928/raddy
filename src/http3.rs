@@ -700,12 +700,13 @@ async fn forward_h2_resp_to_h3(
             }
         };
 
-        let _ = recv_body.flow_control().release_capacity(chunk.len());
-        if !chunk.is_empty() {
+        let chunk_len = chunk.len();
+        if chunk_len > 0 {
             if let Err(e) = h3_send.send_data(chunk).await {
                 debug!("Failed to send HTTP/3 response body to {}: {}", client_addr, e);
                 return false;
             }
+            let _ = recv_body.flow_control().release_capacity(chunk_len);
         }
     }
 

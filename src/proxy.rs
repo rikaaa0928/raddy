@@ -1,12 +1,16 @@
 use async_trait::async_trait;
+use bytes::Bytes;
 use log::{debug, error, info, warn};
 use pingora::http::RequestHeader;
 use pingora::prelude::*;
 use pingora::proxy::{ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
+use std::collections::HashMap;
 use std::ops::Deref;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Notify, oneshot};
 use url::Url;
 
 use crate::acme::ChallengeStore;
@@ -69,6 +73,7 @@ pub struct ProxyService {
     is_tls: bool,
     challenge_store: Arc<ChallengeStore>,
     alt_svc_header: Option<http::HeaderValue>,
+    h2_pool: Arc<UpstreamH2Pool>,
 }
 
 impl ProxyService {
@@ -87,6 +92,7 @@ impl ProxyService {
             is_tls,
             challenge_store,
             alt_svc_header,
+            h2_pool: Arc::new(UpstreamH2Pool::new()),
         }
     }
 
@@ -99,6 +105,7 @@ impl ProxyService {
             is_tls: true,
             challenge_store,
             alt_svc_header: None,
+            h2_pool: Arc::new(UpstreamH2Pool::new()),
         }
     }
 
@@ -384,8 +391,31 @@ impl ProxyHttp for ProxyService {
             }
         }
 
-        if let Some((idx, _)) = matched {
+        if let Some((idx, route)) = matched {
             ctx.route_index = Some(idx);
+
+            if session.downstream_session.is_http2() {
+                let req_header = session.req_header();
+                let is_websocket = req_header
+                    .headers
+                    .get("upgrade")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+                    || route.upstream.protocol.is_websocket();
+                let is_http2_upstream = req_header
+                    .headers
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.starts_with("application/grpc"))
+                    || route.upstream.protocol.is_http2();
+
+                if is_http2_upstream && !is_websocket {
+                    ctx.is_websocket = false;
+                    ctx.is_http2_upstream = true;
+                    self.handle_h2_bidi_proxy(session, idx).await?;
+                    return Ok(true);
+                }
+            }
         }
 
         Ok(false)
@@ -815,6 +845,1189 @@ impl ProxyHttp for ProxyService {
                 upstream_info
             );
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct H2PoolKey {
+    host: String,
+    port: u16,
+    use_tls: bool,
+    max_h2_streams: usize,
+    stream_window: u32,
+    conn_window: u32,
+    ping_interval_secs: u64,
+    idle_timeout_secs: u64,
+}
+
+#[derive(Clone, Debug)]
+struct H2ConnectSpec {
+    key: H2PoolKey,
+    connect_timeout: Option<Duration>,
+    total_connect_timeout: Option<Duration>,
+}
+
+struct PooledH2Conn {
+    sender: h2::client::SendRequest<Bytes>,
+    active_streams: Arc<AtomicUsize>,
+    max_streams: usize,
+    alive: Arc<AtomicBool>,
+    last_used_ms: Arc<AtomicU64>,
+}
+
+impl PooledH2Conn {
+    #[inline]
+    fn now_epoch_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    fn touch(&self) {
+        self.last_used_ms
+            .store(Self::now_epoch_ms(), Ordering::Relaxed);
+    }
+
+    fn try_reserve_stream(self: &Arc<Self>) -> Option<ActiveStreamGuard> {
+        let limit = self
+            .max_streams
+            .min(self.sender.current_max_send_streams());
+        if limit == 0 {
+            return None;
+        }
+        let mut cur = self.active_streams.load(Ordering::Acquire);
+        loop {
+            if !self.alive.load(Ordering::Acquire) || cur >= limit {
+                return None;
+            }
+            match self.active_streams.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.touch();
+                    return Some(ActiveStreamGuard {
+                        conn: Arc::clone(self),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+struct ActiveStreamGuard {
+    conn: Arc<PooledH2Conn>,
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.conn.active_streams.fetch_sub(1, Ordering::AcqRel);
+        self.conn.touch();
+    }
+}
+
+struct H2EndpointPool {
+    conns: Mutex<Vec<Arc<PooledH2Conn>>>,
+    rr: AtomicUsize,
+    create_locks: [tokio::sync::Mutex<()>; 8],
+    create_rr: AtomicUsize,
+}
+
+impl H2EndpointPool {
+    fn new() -> Self {
+        Self {
+            conns: Mutex::new(Vec::new()),
+            rr: AtomicUsize::new(0),
+            create_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+            create_rr: AtomicUsize::new(0),
+        }
+    }
+
+    fn try_reserve_existing(
+        &self,
+    ) -> Option<(ActiveStreamGuard, h2::client::SendRequest<Bytes>)> {
+        let mut conns = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+        conns.retain(|c| c.alive.load(Ordering::Acquire));
+        let len = conns.len();
+        if len == 0 {
+            return None;
+        }
+        let start = self.rr.fetch_add(1, Ordering::Relaxed) % len;
+        let mut best_idx: Option<usize> = None;
+        let mut best_active = usize::MAX;
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            let c = &conns[idx];
+            if !c.alive.load(Ordering::Acquire) {
+                continue;
+            }
+            let active = c.active_streams.load(Ordering::Acquire);
+            let limit = c
+                .max_streams
+                .min(c.sender.current_max_send_streams());
+            if active < limit && active < best_active {
+                best_active = active;
+                best_idx = Some(idx);
+                if active == 0 {
+                    break;
+                }
+            }
+        }
+
+        if let Some(idx) = best_idx {
+            if let Some(guard) = conns[idx].try_reserve_stream() {
+                let sender = conns[idx].sender.clone();
+                return Some((guard, sender));
+            }
+        }
+
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            if let Some(guard) = conns[idx].try_reserve_stream() {
+                let sender = conns[idx].sender.clone();
+                return Some((guard, sender));
+            }
+        }
+        None
+    }
+
+    async fn acquire(
+        &self,
+        spec: &H2ConnectSpec,
+    ) -> Result<(ActiveStreamGuard, h2::client::SendRequest<Bytes>), Box<pingora::Error>> {
+        while let Some((guard, mut sender)) = self.try_reserve_existing() {
+            match std::future::poll_fn(|cx| sender.poll_ready(cx)).await {
+                Ok(()) => return Ok((guard, sender)),
+                Err(e) => {
+                    debug!(
+                        "Evicting stale upstream H2 connection to {}:{}: {}",
+                        spec.key.host, spec.key.port, e
+                    );
+                    guard.conn.alive.store(false, Ordering::Release);
+                    drop(guard);
+                }
+            }
+        }
+
+        let lock_idx = self.create_rr.fetch_add(1, Ordering::Relaxed) % self.create_locks.len();
+        let _create_guard = self.create_locks[lock_idx].lock().await;
+
+        while let Some((guard, mut sender)) = self.try_reserve_existing() {
+            match std::future::poll_fn(|cx| sender.poll_ready(cx)).await {
+                Ok(()) => return Ok((guard, sender)),
+                Err(_) => {
+                    guard.conn.alive.store(false, Ordering::Release);
+                    drop(guard);
+                }
+            }
+        }
+
+        let (conn_arc, mut sender) = connect_new_h2_conn(spec).await?;
+        let guard = ActiveStreamGuard {
+            conn: Arc::clone(&conn_arc),
+        };
+        {
+            let mut conns = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+            conns.retain(|c| c.alive.load(Ordering::Acquire));
+            conns.push(conn_arc);
+        }
+        drop(_create_guard);
+
+        if let Err(e) = std::future::poll_fn(|cx| sender.poll_ready(cx)).await {
+            guard.conn.alive.store(false, Ordering::Release);
+            error!(
+                "Newly connected upstream H2 stream to {}:{} not ready: {}",
+                spec.key.host, spec.key.port, e
+            );
+            return Err(pingora::Error::new(pingora::ErrorType::ConnectError));
+        }
+
+        Ok((guard, sender))
+    }
+}
+
+struct UpstreamH2Pool {
+    endpoints: RwLock<HashMap<H2PoolKey, Arc<H2EndpointPool>>>,
+}
+
+impl UpstreamH2Pool {
+    fn new() -> Self {
+        Self {
+            endpoints: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn endpoint(&self, key: &H2PoolKey) -> Arc<H2EndpointPool> {
+        {
+            let map = self.endpoints.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(ep) = map.get(key) {
+                return Arc::clone(ep);
+            }
+        }
+        let mut map = self.endpoints.write().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(key.clone())
+                .or_insert_with(|| Arc::new(H2EndpointPool::new())),
+        )
+    }
+
+    async fn acquire_and_send(
+        &self,
+        spec: &H2ConnectSpec,
+        req: http::Request<()>,
+        end_of_stream: bool,
+    ) -> Result<
+        (
+            ActiveStreamGuard,
+            h2::client::ResponseFuture,
+            h2::SendStream<Bytes>,
+        ),
+        Box<pingora::Error>,
+    > {
+        let ep = self.endpoint(&spec.key);
+        let (guard, mut sender) = ep.acquire(spec).await?;
+        let retry_req = req.clone();
+        match sender.send_request(req, end_of_stream) {
+            Ok((resp_fut, send_stream)) => Ok((guard, resp_fut, send_stream)),
+            Err(e) => {
+                debug!(
+                    "Upstream H2 send_request failed on {}:{}, retrying fresh connection: {}",
+                    spec.key.host, spec.key.port, e
+                );
+                guard.conn.alive.store(false, Ordering::Release);
+                drop(guard);
+
+                let (guard2, mut sender2) = ep.acquire(spec).await?;
+                match sender2.send_request(retry_req, end_of_stream) {
+                    Ok((resp_fut, send_stream)) => Ok((guard2, resp_fut, send_stream)),
+                    Err(e2) => {
+                        guard2.conn.alive.store(false, Ordering::Release);
+                        error!(
+                            "Upstream H2 send_request retry failed on {}:{}: {}",
+                            spec.key.host, spec.key.port, e2
+                        );
+                        Err(pingora::Error::new(pingora::ErrorType::ConnectError))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn build_upstream_tls_connector() -> Result<boring::ssl::SslConnector, Box<pingora::Error>> {
+    let mut builder =
+        boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls()).map_err(|e| {
+            error!("Failed to initialize BoringSSL upstream connector: {}", e);
+            pingora::Error::new(pingora::ErrorType::InternalError)
+        })?;
+    if let Some(ca_file) = std::env::var_os("SSL_CERT_FILE") {
+        let _ = builder.set_ca_file(ca_file);
+    } else {
+        for path in [
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/cert.pem",
+        ] {
+            if std::path::Path::new(path).exists() {
+                let _ = builder.set_ca_file(path);
+                break;
+            }
+        }
+    }
+    let _ = builder.set_default_verify_paths();
+    Ok(builder.build())
+}
+
+async fn connect_new_h2_conn(
+    spec: &H2ConnectSpec,
+) -> Result<(Arc<PooledH2Conn>, h2::client::SendRequest<Bytes>), Box<pingora::Error>> {
+    let total_fut = async {
+        let tcp_fut = tokio::net::TcpStream::connect((spec.key.host.as_str(), spec.key.port));
+        let tcp = match spec.connect_timeout {
+            Some(t) => tokio::time::timeout(t, tcp_fut)
+                .await
+                .map_err(|_| pingora::Error::new(pingora::ErrorType::ConnectTimedout))?
+                .map_err(|e| {
+                    debug!(
+                        "Upstream TCP connect failed to {}:{}: {}",
+                        spec.key.host, spec.key.port, e
+                    );
+                    pingora::Error::new(pingora::ErrorType::ConnectError)
+                })?,
+            None => tcp_fut.await.map_err(|e| {
+                debug!(
+                    "Upstream TCP connect failed to {}:{}: {}",
+                    spec.key.host, spec.key.port, e
+                );
+                pingora::Error::new(pingora::ErrorType::ConnectError)
+            })?,
+        };
+        let _ = tcp.set_nodelay(true);
+
+        let mut builder = h2::client::Builder::new();
+        builder
+            .enable_push(false)
+            .initial_max_send_streams(spec.key.max_h2_streams)
+            .max_concurrent_streams(1)
+            .max_frame_size(64 * 1024)
+            .initial_window_size(spec.key.stream_window)
+            .initial_connection_window_size(spec.key.conn_window);
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let active_streams = Arc::new(AtomicUsize::new(1));
+        let last_used_ms = Arc::new(AtomicU64::new(PooledH2Conn::now_epoch_ms()));
+
+        if spec.key.use_tls {
+            let connector = build_upstream_tls_connector()?;
+            let mut conf = connector.configure().map_err(|e| {
+                error!("Failed to configure upstream TLS session: {}", e);
+                pingora::Error::new(pingora::ErrorType::InternalError)
+            })?;
+            conf.set_alpn_protos(b"\x02h2").map_err(|e| {
+                error!("Failed to set H2 ALPN on upstream TLS session: {}", e);
+                pingora::Error::new(pingora::ErrorType::InternalError)
+            })?;
+            conf.set_verify(boring::ssl::SslVerifyMode::PEER);
+            if let Ok(ip) = spec.key.host.parse::<std::net::IpAddr>() {
+                conf.set_use_server_name_indication(false);
+                conf.set_verify_hostname(false);
+                let _ = conf.param_mut().set_ip(ip);
+            }
+            let tls_stream = tokio_boring::connect(conf, &spec.key.host, tcp)
+                .await
+                .map_err(|e| {
+                    error!(
+                        "Upstream TLS handshake failed to {}:{}: {}",
+                        spec.key.host, spec.key.port, e
+                    );
+                    pingora::Error::new(pingora::ErrorType::TLSHandshakeFailure)
+                })?;
+
+            let (sender, conn) = builder.handshake(tls_stream).await.map_err(|e| {
+                error!(
+                    "Upstream H2 TLS handshake failed to {}:{}: {}",
+                    spec.key.host, spec.key.port, e
+                );
+                pingora::Error::new(pingora::ErrorType::HandshakeError)
+            })?;
+            let conn_max = conn.max_concurrent_send_streams();
+            tokio::spawn(drive_h2_upstream_conn(
+                conn,
+                Arc::clone(&alive),
+                Arc::clone(&active_streams),
+                Arc::clone(&last_used_ms),
+                spec.key.ping_interval_secs,
+                spec.key.idle_timeout_secs,
+            ));
+            let conn_arc = Arc::new(PooledH2Conn {
+                sender: sender.clone(),
+                active_streams,
+                max_streams: spec.key.max_h2_streams.min(conn_max).max(1),
+                alive,
+                last_used_ms,
+            });
+            Ok((conn_arc, sender))
+        } else {
+            let (sender, conn) = builder.handshake(tcp).await.map_err(|e| {
+                error!(
+                    "Upstream H2c handshake failed to {}:{}: {}",
+                    spec.key.host, spec.key.port, e
+                );
+                pingora::Error::new(pingora::ErrorType::HandshakeError)
+            })?;
+            let conn_max = conn.max_concurrent_send_streams();
+            tokio::spawn(drive_h2_upstream_conn(
+                conn,
+                Arc::clone(&alive),
+                Arc::clone(&active_streams),
+                Arc::clone(&last_used_ms),
+                spec.key.ping_interval_secs,
+                spec.key.idle_timeout_secs,
+            ));
+            let conn_arc = Arc::new(PooledH2Conn {
+                sender: sender.clone(),
+                active_streams,
+                max_streams: spec.key.max_h2_streams.min(conn_max).max(1),
+                alive,
+                last_used_ms,
+            });
+            Ok((conn_arc, sender))
+        }
+    };
+
+    match spec.total_connect_timeout {
+        Some(t) => tokio::time::timeout(t, total_fut)
+            .await
+            .map_err(|_| pingora::Error::new(pingora::ErrorType::ConnectTimedout))?,
+        None => total_fut.await,
+    }
+}
+
+async fn drive_h2_upstream_conn<S>(
+    mut conn: h2::client::Connection<S>,
+    alive: Arc<AtomicBool>,
+    active_streams: Arc<AtomicUsize>,
+    last_used_ms: Arc<AtomicU64>,
+    ping_interval_secs: u64,
+    idle_timeout_secs: u64,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    let dropped = Arc::new(AtomicBool::new(false));
+    let ping_rx = if ping_interval_secs > 0 {
+        if let Some(mut pp) = conn.ping_pong() {
+            let (tx, rx) = oneshot::channel::<()>();
+            let dropped2 = Arc::clone(&dropped);
+            let interval = Duration::from_secs(ping_interval_secs);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(interval).await;
+                    if dropped2.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match tokio::time::timeout(Duration::from_secs(5), pp.ping(h2::Ping::opaque()))
+                        .await
+                    {
+                        Ok(Ok(_)) => {}
+                        _ => {
+                            let _ = tx.send(());
+                            break;
+                        }
+                    }
+                }
+            });
+            Some(rx)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let idle_timeout_ms = idle_timeout_secs.saturating_mul(1000);
+    let tick_dur = if idle_timeout_ms > 0 {
+        Duration::from_millis(idle_timeout_ms.clamp(500, 5000))
+    } else {
+        Duration::from_secs(3600)
+    };
+    let mut idle_tick = tokio::time::interval(tick_dur);
+    idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume initial immediate tick
+    idle_tick.tick().await;
+
+    let mut ping_rx = ping_rx;
+    loop {
+        let wait_ping = async {
+            match ping_rx.as_mut() {
+                Some(rx) => {
+                    let _ = rx.await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        tokio::select! {
+            res = &mut conn => {
+                if let Err(e) = res {
+                    debug!("Upstream H2 connection closed with error: {}", e);
+                }
+                alive.store(false, Ordering::Release);
+                break;
+            }
+            _ = wait_ping => {
+                warn!("Upstream H2 PING timeout/error, closing pooled connection");
+                alive.store(false, Ordering::Release);
+                break;
+            }
+            _ = idle_tick.tick(), if idle_timeout_ms > 0 => {
+                let elapsed = PooledH2Conn::now_epoch_ms()
+                    .saturating_sub(last_used_ms.load(Ordering::Relaxed));
+                if elapsed >= idle_timeout_ms {
+                    alive.store(false, Ordering::Release);
+                    if active_streams
+                        .compare_exchange(0, usize::MAX, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        break;
+                    } else {
+                        alive.store(true, Ordering::Release);
+                    }
+                }
+            }
+        }
+    }
+
+    dropped.store(true, Ordering::Release);
+    alive.store(false, Ordering::Release);
+}
+
+enum ReqForwardOutcome {
+    HalfClosed,
+    UpstreamWriteClosed,
+    DownstreamAborted,
+}
+
+async fn forward_h2_req_to_upstream(
+    v2: &mut pingora::protocols::http::v2::server::HttpSession,
+    upstream_send: &mut h2::SendStream<Bytes>,
+    pending_chunk: &mut Option<Bytes>,
+) -> ReqForwardOutcome {
+    loop {
+        if let Some(chunk) = pending_chunk.as_mut() {
+            if chunk.is_empty() {
+                *pending_chunk = None;
+                continue;
+            }
+            let want = chunk.len();
+            upstream_send.reserve_capacity(want);
+            match std::future::poll_fn(|cx| upstream_send.poll_capacity(cx)).await {
+                Some(Ok(cap)) if cap > 0 => {
+                    let to_send = chunk.split_to(want.min(cap));
+                    let remove = chunk.is_empty();
+                    if let Err(e) = upstream_send.send_data(to_send, false) {
+                        debug!("Upstream H2 send_data error: {}", e);
+                        return ReqForwardOutcome::UpstreamWriteClosed;
+                    }
+                    if remove {
+                        *pending_chunk = None;
+                    }
+                }
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    debug!("Upstream H2 poll_capacity error: {}", e);
+                    return ReqForwardOutcome::UpstreamWriteClosed;
+                }
+                None => {
+                    debug!("Upstream H2 send stream closed");
+                    return ReqForwardOutcome::UpstreamWriteClosed;
+                }
+            }
+            continue;
+        }
+
+        match v2.read_body_bytes().await {
+            Ok(Some(bytes)) => {
+                if !bytes.is_empty() {
+                    *pending_chunk = Some(bytes);
+                }
+            }
+            Ok(None) => {
+                let _ = upstream_send.send_data(Bytes::new(), true);
+                return ReqForwardOutcome::HalfClosed;
+            }
+            Err(e) => {
+                debug!("Downstream H2 read_body_bytes error: {}", e);
+                upstream_send.send_reset(h2::Reason::CANCEL);
+                return ReqForwardOutcome::DownstreamAborted;
+            }
+        }
+    }
+}
+
+enum CapOrReset {
+    Reset,
+    Cap(Option<Result<usize, h2::Error>>),
+}
+
+async fn write_h2_downstream_chunk(
+    downstream_send: &mut h2::SendStream<Bytes>,
+    mut chunk: Bytes,
+    write_timeout: Option<Duration>,
+) -> bool {
+    let deadline = write_timeout.map(|d| tokio::time::Instant::now() + d);
+    while !chunk.is_empty() {
+        downstream_send.reserve_capacity(chunk.len());
+        let event_fut = std::future::poll_fn(|cx| {
+            if let std::task::Poll::Ready(_) = downstream_send.poll_reset(cx) {
+                return std::task::Poll::Ready(CapOrReset::Reset);
+            }
+            match downstream_send.poll_capacity(cx) {
+                std::task::Poll::Ready(cap) => std::task::Poll::Ready(CapOrReset::Cap(cap)),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        });
+        let event = match deadline {
+            Some(dl) => {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(dl) => {
+                        warn!("Downstream H2 write timeout");
+                        return false;
+                    }
+                    ev = event_fut => ev,
+                }
+            }
+            None => event_fut.await,
+        };
+        match event {
+            CapOrReset::Reset => return false,
+            CapOrReset::Cap(Some(Ok(cap))) if cap > 0 => {
+                let to_send = chunk.split_to(chunk.len().min(cap));
+                if downstream_send.send_data(to_send, false).is_err() {
+                    return false;
+                }
+            }
+            CapOrReset::Cap(Some(Ok(_))) => continue,
+            CapOrReset::Cap(_) => return false,
+        }
+    }
+    true
+}
+
+async fn read_upstream_h2_chunk(
+    recv_body: &mut h2::RecvStream,
+    downstream_send: &mut h2::SendStream<Bytes>,
+    read_timeout: Option<Duration>,
+) -> Result<Option<Bytes>, ()> {
+    let reset_fut = std::future::poll_fn(|cx| downstream_send.poll_reset(cx));
+    let data_fut = recv_body.data();
+    let res = match read_timeout {
+        Some(t) => {
+            tokio::select! {
+                biased;
+                _ = reset_fut => return Err(()),
+                _ = tokio::time::sleep(t) => {
+                    warn!("Upstream H2 read timeout");
+                    return Err(());
+                }
+                r = data_fut => r,
+            }
+        }
+        None => {
+            tokio::select! {
+                biased;
+                _ = reset_fut => return Err(()),
+                r = data_fut => r,
+            }
+        }
+    };
+    match res {
+        Some(Ok(chunk)) => Ok(Some(chunk)),
+        Some(Err(e)) => {
+            debug!("Upstream H2 response body read error: {}", e);
+            Err(())
+        }
+        None => Ok(None),
+    }
+}
+
+async fn forward_upstream_h2_resp_to_downstream(
+    recv_body: &mut h2::RecvStream,
+    downstream_send: &mut h2::SendStream<Bytes>,
+    read_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
+) -> bool {
+    loop {
+        match read_upstream_h2_chunk(recv_body, downstream_send, read_timeout).await {
+            Ok(Some(chunk)) => {
+                let len = chunk.len();
+                if len > 0 {
+                    if !write_h2_downstream_chunk(downstream_send, chunk, write_timeout).await {
+                        return false;
+                    }
+                    let _ = recv_body.flow_control().release_capacity(len);
+                }
+            }
+            Ok(None) => break,
+            Err(()) => {
+                downstream_send.send_reset(h2::Reason::CANCEL);
+                return false;
+            }
+        }
+    }
+
+    let trailers_fut = recv_body.trailers();
+    let reset_fut = std::future::poll_fn(|cx| downstream_send.poll_reset(cx));
+    let trailers_res = match read_timeout {
+        Some(t) => {
+            tokio::select! {
+                biased;
+                _ = reset_fut => return false,
+                _ = tokio::time::sleep(t) => {
+                    warn!("Upstream H2 trailers read timeout");
+                    downstream_send.send_reset(h2::Reason::CANCEL);
+                    return false;
+                }
+                r = trailers_fut => r,
+            }
+        }
+        None => {
+            tokio::select! {
+                biased;
+                _ = reset_fut => return false,
+                r = trailers_fut => r,
+            }
+        }
+    };
+
+    match trailers_res {
+        Ok(Some(trailers)) if !trailers.is_empty() => {
+            if let Err(e) = downstream_send.send_trailers(trailers) {
+                debug!("Failed to write downstream H2 response trailers: {}", e);
+                return false;
+            }
+            true
+        }
+        Ok(_) => {
+            if let Err(e) = downstream_send.send_data(Bytes::new(), true) {
+                debug!("Failed to finish downstream H2 response stream: {}", e);
+                return false;
+            }
+            true
+        }
+        Err(e) => {
+            debug!("Failed to read upstream H2 response trailers: {}", e);
+            downstream_send.send_reset(h2::Reason::CANCEL);
+            false
+        }
+    }
+}
+
+impl ProxyService {
+    fn build_h2_spec_and_request(
+        &self,
+        v2: &pingora::protocols::http::v2::server::HttpSession,
+        route: &RouteConfig,
+    ) -> Result<(H2ConnectSpec, http::Request<()>), Box<pingora::Error>> {
+        let (host, port, use_tls, is_local, mut host_header, base_path) =
+            if let Some(parsed) = &route.parsed_upstream {
+                (
+                    parsed.host.clone(),
+                    parsed.port,
+                    parsed.use_tls,
+                    parsed.is_local,
+                    parsed
+                        .host_header
+                        .as_ref()
+                        .and_then(|hv| hv.to_str().ok())
+                        .map(|s| s.to_string()),
+                    parsed.base_path.clone(),
+                )
+            } else {
+                let (h, p, tls) = Self::parse_upstream(route)?;
+                let is_local = Self::is_local_upstream(&h);
+                let parsed_url = Url::parse(&route.upstream.url).ok();
+                let hh = parsed_url.as_ref().and_then(|u| {
+                    u.host_str().map(|hs| match u.port() {
+                        Some(explicit_port) => format!("{}:{}", hs, explicit_port),
+                        None => hs.to_string(),
+                    })
+                });
+                let bp = parsed_url.and_then(|u| {
+                    let up = u.path();
+                    if !up.is_empty() && up != "/" {
+                        Some(up.to_string())
+                    } else {
+                        None
+                    }
+                });
+                (h, p, tls, is_local, hh, bp)
+            };
+
+        let req_header = v2.req_header();
+        let rewritten_uri = if route.rewrite_regex.is_some() || route.rewrite_query_regex.is_some() {
+            Self::rewrite_uri(&req_header.uri, route)?
+        } else {
+            None
+        };
+        let effective_uri = rewritten_uri.as_ref().unwrap_or(&req_header.uri);
+
+        let path_and_query_str = if let Some(upstream_path) = base_path.as_deref() {
+            let orig_path = effective_uri.path();
+            let new_path = if orig_path == "/" {
+                upstream_path.to_string()
+            } else {
+                format!("{}{}", upstream_path.trim_end_matches('/'), orig_path)
+            };
+            if let Some(query) = effective_uri.query() {
+                format!("{}?{}", new_path, query)
+            } else {
+                new_path
+            }
+        } else {
+            effective_uri
+                .path_and_query()
+                .map(|pq| pq.as_str())
+                .unwrap_or("/")
+                .to_string()
+        };
+
+        let mut headers = http::HeaderMap::with_capacity(req_header.headers.len() + 4);
+        for (name, val) in req_header.headers.iter() {
+            let n = name.as_str();
+            if n.starts_with(':')
+                || n.eq_ignore_ascii_case("connection")
+                || n.eq_ignore_ascii_case("keep-alive")
+                || n.eq_ignore_ascii_case("transfer-encoding")
+                || n.eq_ignore_ascii_case("upgrade")
+                || n.eq_ignore_ascii_case("proxy-connection")
+                || n.eq_ignore_ascii_case("host")
+            {
+                continue;
+            }
+            if n.eq_ignore_ascii_case("te") {
+                if val
+                    .to_str()
+                    .map(|s| s.eq_ignore_ascii_case("trailers"))
+                    .unwrap_or(false)
+                {
+                    headers.append(name.clone(), val.clone());
+                }
+                continue;
+            }
+            headers.append(name.clone(), val.clone());
+        }
+
+        if !route.compiled_headers.is_empty() {
+            let mut original_host_cache: Option<Option<&str>> = None;
+            for header in &route.compiled_headers {
+                let hv = match &header.value {
+                    CompiledHeaderValue::Static(hv) => hv.clone(),
+                    CompiledHeaderValue::Dynamic(template) => {
+                        let orig_host = *original_host_cache
+                            .get_or_insert_with(|| Self::original_host(req_header));
+                        let expanded = Self::expand_header_value(template, orig_host);
+                        http::HeaderValue::from_bytes(expanded.as_bytes()).map_err(|e| {
+                            error!("Invalid header value for '{}': {}", header.name, e);
+                            pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader)
+                        })?
+                    }
+                };
+                if header.name == http::header::HOST {
+                    if let Ok(s) = hv.to_str() {
+                        host_header = Some(s.to_string());
+                    }
+                } else {
+                    headers.insert(header.name.clone(), hv);
+                }
+            }
+        } else if !route.headers.is_empty() {
+            let orig_host = Self::original_host(req_header);
+            for (key, value) in &route.headers {
+                let expanded = Self::expand_header_value(value, orig_host);
+                let name = http::header::HeaderName::from_bytes(key.as_bytes()).map_err(|e| {
+                    error!("Invalid header name '{}': {}", key, e);
+                    pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader)
+                })?;
+                let hv = http::HeaderValue::from_bytes(expanded.as_bytes()).map_err(|e| {
+                    error!("Invalid header value for '{}': {}", key, e);
+                    pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader)
+                })?;
+                if name == http::header::HOST {
+                    host_header = Some(expanded);
+                } else {
+                    headers.insert(name, hv);
+                }
+            }
+        }
+
+        let is_grpc_content = headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("application/grpc"));
+        if is_grpc_content && !headers.contains_key(http::header::TE) {
+            headers.insert(http::header::TE, http::HeaderValue::from_static("trailers"));
+        }
+
+        if let Some(client_addr) = v2.client_addr() {
+            if let Some(ip) = client_addr.as_inet() {
+                let mut ip_buf = [0u8; 64];
+                let ip_len = {
+                    use std::io::Write;
+                    let mut cursor = std::io::Cursor::new(&mut ip_buf[..]);
+                    let _ = write!(cursor, "{}", ip.ip());
+                    cursor.position() as usize
+                };
+                if let Ok(ip_hv) = http::HeaderValue::from_bytes(&ip_buf[..ip_len]) {
+                    let is_loopback = ip.ip().is_loopback();
+                    let has_real_ip = req_header.headers.get("X-Real-IP").is_some();
+                    if !(is_loopback && has_real_ip) {
+                        headers.insert(
+                            http::header::HeaderName::from_static("x-real-ip"),
+                            ip_hv.clone(),
+                        );
+                    }
+                    if let Some(existing_xff) = req_header.headers.get("X-Forwarded-For") {
+                        if let Ok(xff_str) = existing_xff.to_str() {
+                            if !is_loopback {
+                                let ip_str = std::str::from_utf8(&ip_buf[..ip_len]).unwrap_or("");
+                                let new_xff = format!("{}, {}", xff_str, ip_str);
+                                if let Ok(hv) = http::HeaderValue::from_str(&new_xff) {
+                                    headers.insert(
+                                        http::header::HeaderName::from_static("x-forwarded-for"),
+                                        hv,
+                                    );
+                                }
+                            } else {
+                                headers.insert(
+                                    http::header::HeaderName::from_static("x-forwarded-for"),
+                                    existing_xff.clone(),
+                                );
+                            }
+                        }
+                    } else {
+                        headers.insert(
+                            http::header::HeaderName::from_static("x-forwarded-for"),
+                            ip_hv,
+                        );
+                    }
+                }
+            }
+        }
+
+        let authority_str = host_header.unwrap_or_else(|| format!("{}:{}", host, port));
+        let authority =
+            http::uri::Authority::try_from(authority_str.as_str()).map_err(|e| {
+                error!("Invalid upstream authority '{}': {}", authority_str, e);
+                pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader)
+            })?;
+        if authority.as_str().contains('@') {
+            return Err(pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader));
+        }
+        let scheme = if use_tls { "https" } else { "http" };
+        let upstream_uri = http::uri::Builder::new()
+            .scheme(scheme)
+            .authority(authority)
+            .path_and_query(path_and_query_str.as_str())
+            .build()
+            .map_err(|e| {
+                error!("Failed to build upstream H2 URI: {}", e);
+                pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader)
+            })?;
+
+        let mut upstream_req = http::Request::builder()
+            .method(req_header.method.clone())
+            .uri(upstream_uri)
+            .version(http::Version::HTTP_2)
+            .body(())
+            .map_err(|e| {
+                error!("Failed to build upstream H2 request: {}", e);
+                pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader)
+            })?;
+        *upstream_req.headers_mut() = headers;
+
+        let timeouts = &self.config.timeouts;
+        let max_h2_streams = route
+            .upstream
+            .max_h2_streams
+            .unwrap_or(DEFAULT_UPSTREAM_MAX_H2_STREAMS)
+            .max(1);
+        let stream_window = route
+            .upstream
+            .h2_stream_window_size
+            .unwrap_or(DEFAULT_UPSTREAM_H2_STREAM_WINDOW)
+            .max(1);
+        let conn_window = route
+            .upstream
+            .h2_connection_window_size
+            .unwrap_or(DEFAULT_UPSTREAM_H2_CONN_WINDOW)
+            .max(1);
+        let ping_interval_secs = timeouts.upstream_h2_ping_interval_secs.unwrap_or(0);
+        let idle_timeout_secs = timeouts.upstream_idle_secs(is_local).unwrap_or(0);
+
+        let spec = H2ConnectSpec {
+            key: H2PoolKey {
+                host,
+                port,
+                use_tls,
+                max_h2_streams,
+                stream_window,
+                conn_window,
+                ping_interval_secs,
+                idle_timeout_secs,
+            },
+            connect_timeout: timeouts.upstream_connect_secs.map(Duration::from_secs),
+            total_connect_timeout: timeouts.upstream_total_connect_secs.map(Duration::from_secs),
+        };
+
+        Ok((spec, upstream_req))
+    }
+
+    fn write_h2_bad_gateway(
+        v2: &mut pingora::protocols::http::v2::server::HttpSession,
+    ) -> Result<(), Box<pingora::Error>> {
+        let mut hdr = pingora::http::ResponseHeader::build(502, Some(2))?;
+        hdr.insert_header("content-type", "text/plain; charset=utf-8")?;
+        v2.write_response_header(Box::new(hdr), true)
+            .map_err(|e| e.into_down())
+    }
+
+    async fn handle_h2_bidi_proxy(
+        &self,
+        session: &mut Session,
+        route_idx: usize,
+    ) -> Result<(), Box<pingora::Error>> {
+        let route = &self.config.routes[route_idx];
+        let pingora::protocols::http::server::Session::H2(v2) = &mut *session.downstream_session
+        else {
+            return Err(pingora::Error::new(pingora::ErrorType::InternalError));
+        };
+
+        let (spec, upstream_req) = self.build_h2_spec_and_request(v2, route)?;
+        let req_empty = v2.is_body_empty();
+
+        let (stream_guard, response_fut, mut upstream_send) = match self
+            .h2_pool
+            .acquire_and_send(&spec, upstream_req, req_empty)
+            .await
+        {
+            Ok(parts) => parts,
+            Err(_) => {
+                return Self::write_h2_bad_gateway(v2);
+            }
+        };
+
+        // Phase 1: concurrently stream request body frames while waiting for upstream response headers.
+        // `pending_chunk` ensures full cancel-safety across the Phase 1 -> Phase 2 handoff.
+        let mut pending_chunk: Option<Bytes> = None;
+        let mut req_done = req_empty;
+        let mut upstream_write_closed = false;
+        let mut downstream_aborted = false;
+
+        let upstream_resp_res = if req_done {
+            Some(response_fut.await)
+        } else {
+            tokio::pin!(response_fut);
+            let mut upload_fut = std::pin::pin!(forward_h2_req_to_upstream(
+                v2,
+                &mut upstream_send,
+                &mut pending_chunk,
+            ));
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut response_fut => break Some(res),
+                    outcome = &mut upload_fut, if !req_done => {
+                        req_done = true;
+                        match outcome {
+                            ReqForwardOutcome::HalfClosed => {}
+                            ReqForwardOutcome::UpstreamWriteClosed => {
+                                upstream_write_closed = true;
+                            }
+                            ReqForwardOutcome::DownstreamAborted => {
+                                downstream_aborted = true;
+                                break None;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        if downstream_aborted {
+            v2.shutdown_with_reason(h2::Reason::CANCEL);
+            drop(stream_guard);
+            return Ok(());
+        }
+
+        let upstream_resp = match upstream_resp_res {
+            Some(Ok(resp)) => resp,
+            Some(Err(e)) => {
+                debug!("Upstream H2 response future failed: {}", e);
+                if !req_done {
+                    upstream_send.send_reset(h2::Reason::CANCEL);
+                }
+                drop(stream_guard);
+                return Self::write_h2_bad_gateway(v2);
+            }
+            None => {
+                drop(stream_guard);
+                return Ok(());
+            }
+        };
+
+        let (head, mut recv_body) = upstream_resp.into_parts();
+        let mut resp_hdr = pingora::http::ResponseHeader::from(head);
+        if !route.compiled_hide_headers.is_empty() {
+            for header_name in &route.compiled_hide_headers {
+                resp_hdr.remove_header(header_name);
+            }
+        } else {
+            for header_name in &route.hide_headers {
+                resp_hdr.remove_header(header_name);
+            }
+        }
+        if let Some(alt_svc) = &self.alt_svc_header {
+            let _ = resp_hdr.insert_header("alt-svc", alt_svc.clone());
+        }
+
+        let resp_eos = recv_body.is_end_stream();
+        v2.write_response_header(Box::new(resp_hdr), resp_eos)
+            .map_err(|e| e.into_down())?;
+
+        if resp_eos {
+            if !req_done {
+                upstream_send.send_reset(h2::Reason::NO_ERROR);
+            }
+            drop(stream_guard);
+            return Ok(());
+        }
+
+        let Some(mut downstream_send) = v2.take_response_body_writer() else {
+            if !req_done {
+                upstream_send.send_reset(h2::Reason::CANCEL);
+            }
+            drop(stream_guard);
+            return Ok(());
+        };
+
+        // Phase 2: true disjoint full-duplex streaming (`&mut v2` + `upstream_send` vs `recv_body` + `downstream_send`).
+        let cancel_upload = Notify::new();
+        let cancel_resp = Notify::new();
+        let resp_clean = AtomicBool::new(false);
+        let read_timeout = self.config.timeouts.upstream_read_secs.map(Duration::from_secs);
+        let write_timeout = self.config.timeouts.upstream_write_secs.map(Duration::from_secs);
+
+        let req_fut = async {
+            if req_done || upstream_write_closed {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel_upload.notified() => {
+                    if resp_clean.load(Ordering::Acquire) {
+                        upstream_send.send_reset(h2::Reason::NO_ERROR);
+                    } else {
+                        upstream_send.send_reset(h2::Reason::CANCEL);
+                    }
+                }
+                outcome = forward_h2_req_to_upstream(v2, &mut upstream_send, &mut pending_chunk) => {
+                    match outcome {
+                        ReqForwardOutcome::HalfClosed | ReqForwardOutcome::UpstreamWriteClosed => {}
+                        ReqForwardOutcome::DownstreamAborted => {
+                            cancel_resp.notify_one();
+                        }
+                    }
+                }
+            }
+        };
+
+        let resp_fut = async {
+            tokio::select! {
+                biased;
+                _ = cancel_resp.notified() => {
+                    downstream_send.send_reset(h2::Reason::CANCEL);
+                }
+                clean = forward_upstream_h2_resp_to_downstream(
+                    &mut recv_body,
+                    &mut downstream_send,
+                    read_timeout,
+                    write_timeout,
+                ) => {
+                    resp_clean.store(clean, Ordering::Release);
+                    cancel_upload.notify_one();
+                }
+            }
+        };
+
+        tokio::join!(req_fut, resp_fut);
+        drop(stream_guard);
+        Ok(())
     }
 }
 
