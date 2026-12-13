@@ -101,10 +101,15 @@ impl ProxyService {
             pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader)
         })?;
 
-        let host = parsed.host_str().ok_or_else(|| {
-            error!("No host in upstream URL: {}", url);
-            pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader)
-        })?;
+        let host = match parsed.host() {
+            Some(url::Host::Domain(d)) => d.to_string(),
+            Some(url::Host::Ipv4(ip)) => ip.to_string(),
+            Some(url::Host::Ipv6(ip)) => ip.to_string(),
+            None => {
+                error!("No host in upstream URL: {}", url);
+                return Err(pingora::Error::new(pingora::ErrorType::InvalidHTTPHeader));
+            }
+        };
 
         let default_port = match route.upstream.protocol {
             Protocol::Http | Protocol::Ws | Protocol::H2c | Protocol::Grpc => 80,
@@ -113,7 +118,7 @@ impl ProxyService {
 
         let port = parsed.port().unwrap_or(default_port);
 
-        Ok((host.to_string(), port, use_tls))
+        Ok((host, port, use_tls))
     }
 
     /// Rewrite the URI based on the route configuration
@@ -196,7 +201,7 @@ impl ProxyService {
 
     #[inline]
     fn is_local_upstream(host: &str) -> bool {
-        matches!(host, "127.0.0.1" | "localhost" | "::1")
+        RouteConfig::is_local_host(host)
     }
 }
 
@@ -747,7 +752,7 @@ impl ProxyHttp for ProxyService {
         _e: Option<&pingora::Error>,
         ctx: &mut Self::CTX,
     ) {
-        if log::log_enabled!(log::Level::Debug) {
+        if log::log_enabled!(log::Level::Info) {
             let req_header = session.req_header();
             let response_code = session.response_written().map(|r| r.status.as_u16());
 
@@ -756,7 +761,7 @@ impl ProxyHttp for ProxyService {
                 .map(|r| r.upstream.url.as_str())
                 .unwrap_or("unknown");
 
-            debug!(
+            info!(
                 "{} {} -> {} (upstream: {})",
                 req_header.method,
                 req_header.uri,
@@ -771,6 +776,7 @@ impl ProxyHttp for ProxyService {
 mod tests {
     use super::*;
     use crate::config::{RewriteConfig, UpstreamConfig};
+    use pingora::upstreams::peer::Peer;
 
     #[test]
     fn test_rewrite_uri() {
@@ -869,6 +875,55 @@ mod tests {
         assert_eq!(
             &*hosts,
             &["a.local", "b.local", "c.local", "d.local", "e.local"]
+        );
+    }
+
+    #[test]
+    fn test_ipv6_upstream_peer_and_fallback_do_not_panic() {
+        let mut route = RouteConfig {
+            hosts: None,
+            path_prefix: None,
+            upstream: UpstreamConfig {
+                url: "http://[::1]:18080/api".to_string(),
+                protocol: Protocol::Http,
+            },
+            headers: Default::default(),
+            hide_headers: Default::default(),
+            force_https_redirect: None,
+            rewrite: None,
+            rewrite_regex: None,
+            rewrite_query: None,
+            rewrite_query_regex: None,
+            parsed_upstream: None,
+            compiled_headers: Vec::new(),
+            compiled_hide_headers: Vec::new(),
+        };
+
+        // Fallback parse_upstream path (parsed_upstream = None)
+        let (host, port, use_tls) = ProxyService::parse_upstream(&route).unwrap();
+        assert_eq!(host, "::1");
+        assert_eq!(port, 18080);
+        assert!(!use_tls);
+        assert!(ProxyService::is_local_upstream(&host));
+        assert!(ProxyService::is_local_upstream("[::1]"));
+        let peer_fallback = HttpPeer::new((host.as_str(), port), use_tls, host.clone());
+        assert_eq!(
+            peer_fallback.address().to_string(),
+            "[::1]:18080"
+        );
+
+        // Pre-parsed path (parsed_upstream = Some(...))
+        route.prepare_caches();
+        let parsed = route.parsed_upstream.as_ref().unwrap();
+        assert!(parsed.is_local);
+        let peer_preparsed = HttpPeer::new(
+            (parsed.host.as_str(), parsed.port),
+            parsed.use_tls,
+            parsed.host.clone(),
+        );
+        assert_eq!(
+            peer_preparsed.address().to_string(),
+            "[::1]:18080"
         );
     }
 }

@@ -365,20 +365,47 @@ impl RouteConfig {
         self.compiled_hide_headers = Self::try_compile_hide_headers(&self.hide_headers);
     }
 
+    pub(crate) fn is_local_host(host: &str) -> bool {
+        let normalized = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        if normalized.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        match normalized.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback(),
+            Ok(std::net::IpAddr::V6(ip)) => {
+                ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+            Err(_) => false,
+        }
+    }
+
     fn try_parse_upstream(upstream: &UpstreamConfig) -> Option<ParsedUpstream> {
         let parsed = Url::parse(&upstream.url).ok()?;
-        let host = parsed.host_str()?;
+        let header_host = parsed.host_str()?;
+        let (connect_host, is_local) = match parsed.host()? {
+            url::Host::Domain(domain) => (
+                domain.to_string(),
+                domain.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
+            ),
+            url::Host::Ipv4(ip) => (ip.to_string(), ip.is_loopback()),
+            url::Host::Ipv6(ip) => (
+                ip.to_string(),
+                ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+            ),
+        };
         let default_port = match upstream.protocol {
             Protocol::Http | Protocol::Ws | Protocol::H2c | Protocol::Grpc => 80,
             Protocol::Https | Protocol::Wss | Protocol::H2 | Protocol::GrpcTls => 443,
         };
         let port = parsed.port().unwrap_or(default_port);
         let use_tls = upstream.protocol.is_tls();
-        let is_local = matches!(host, "127.0.0.1" | "localhost" | "::1");
         let host_header = if let Some(explicit_port) = parsed.port() {
-            http::HeaderValue::from_str(&format!("{}:{}", host, explicit_port)).ok()
+            http::HeaderValue::from_str(&format!("{}:{}", header_host, explicit_port)).ok()
         } else {
-            http::HeaderValue::from_str(host).ok()
+            http::HeaderValue::from_str(header_host).ok()
         };
         let upstream_path = parsed.path();
         let base_path = if !upstream_path.is_empty() && upstream_path != "/" {
@@ -387,7 +414,7 @@ impl RouteConfig {
             None
         };
         Some(ParsedUpstream {
-            host: host.to_string(),
+            host: connect_host,
             port,
             use_tls,
             is_local,
@@ -854,6 +881,76 @@ routes:
         assert_eq!(parsed.base_path.as_deref(), Some("/api"));
         assert_eq!(config.routes[0].compiled_headers.len(), 2);
         assert_eq!(config.routes[0].compiled_hide_headers.len(), 1);
+    }
+
+    #[test]
+    fn test_preparsed_upstream_ipv6_loopback_and_remote() {
+        let yaml = r#"
+listen:
+  address: "0.0.0.0"
+  http_port: 80
+routes:
+  - host: "v6-local.example"
+    upstream:
+      url: "http://[::1]:18080/api"
+      protocol: http
+  - host: "v6-default-port.example"
+    upstream:
+      url: "https://[::1]/v2"
+      protocol: https
+  - host: "v6-mapped.example"
+    upstream:
+      url: "http://[::ffff:127.0.0.1]:8080"
+      protocol: http
+  - host: "v6-remote.example"
+    upstream:
+      url: "http://[2001:db8::1]:8080"
+      protocol: http
+  - host: "localhost-upper.example"
+    upstream:
+      url: "http://LOCALHOST.:3000"
+      protocol: http
+"#;
+        let config: Config = serde_yaml::from_str(yaml).unwrap();
+
+        let p0 = config.routes[0].parsed_upstream.as_ref().unwrap();
+        assert_eq!(p0.host, "::1");
+        assert_eq!(p0.port, 18080);
+        assert!(p0.is_local);
+        assert_eq!(
+            p0.host_header.as_ref().and_then(|v| v.to_str().ok()),
+            Some("[::1]:18080")
+        );
+        assert_eq!(p0.base_path.as_deref(), Some("/api"));
+
+        let p1 = config.routes[1].parsed_upstream.as_ref().unwrap();
+        assert_eq!(p1.host, "::1");
+        assert_eq!(p1.port, 443);
+        assert!(p1.use_tls);
+        assert!(p1.is_local);
+        assert_eq!(
+            p1.host_header.as_ref().and_then(|v| v.to_str().ok()),
+            Some("[::1]")
+        );
+
+        let p2 = config.routes[2].parsed_upstream.as_ref().unwrap();
+        assert_eq!(p2.host, "::ffff:127.0.0.1");
+        assert!(p2.is_local);
+        assert_eq!(
+            p2.host_header.as_ref().and_then(|v| v.to_str().ok()),
+            Some("[::ffff:7f00:1]:8080")
+        );
+
+        let p3 = config.routes[3].parsed_upstream.as_ref().unwrap();
+        assert_eq!(p3.host, "2001:db8::1");
+        assert!(!p3.is_local);
+        assert_eq!(
+            p3.host_header.as_ref().and_then(|v| v.to_str().ok()),
+            Some("[2001:db8::1]:8080")
+        );
+
+        let p4 = config.routes[4].parsed_upstream.as_ref().unwrap();
+        assert!(p4.is_local);
     }
 
     #[test]

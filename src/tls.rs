@@ -4,11 +4,10 @@
 //! When certificates are renewed via ACME, new connections automatically use the
 //! updated certificates without requiring a server restart.
 
-use async_trait::async_trait;
 use log::{debug, error, warn};
 use pingora::listeners::tls::TlsSettings;
 use pingora::tls::ext;
-use pingora::tls::ssl::{NameType, SelectCertError, SslAcceptor, SslAcceptorBuilder, SslMethod, SslRef};
+use pingora::tls::ssl::{NameType, SelectCertError, SslAcceptor, SslAcceptorBuilder, SslMethod};
 use std::sync::Arc;
 
 use crate::acme::CertStore;
@@ -77,67 +76,11 @@ pub fn build_tls_settings(
     Ok(tls_settings)
 }
 
-/// Dynamic certificate provider that implements TlsAccept
-///
-/// This struct reads certificates from a shared CertStore on each TLS handshake,
-/// enabling hot-reload of certificates when they are renewed.
-pub struct DynamicCert {
-    cert_store: Arc<CertStore>,
-}
-
-impl DynamicCert {
-    /// Create a new DynamicCert with a reference to the shared CertStore
-    pub fn new(cert_store: Arc<CertStore>) -> Box<Self> {
-        Box::new(Self { cert_store })
-    }
-}
-
-#[async_trait]
-impl pingora::listeners::TlsAccept for DynamicCert {
-    async fn certificate_callback(&self, ssl: &mut SslRef) {
-        // Extract SNI (Server Name Indication) from the SSL context
-        let sni = ssl.servername(NameType::HOST_NAME);
-
-        debug!("TLS handshake with SNI: {:?}", sni);
-
-        let Some(domain) = sni.filter(|s| !s.is_empty()) else {
-            warn!("TLS handshake rejected: missing SNI");
-            return;
-        };
-
-        match self.cert_store.get_parsed_for_domain(domain) {
-            Some(cert) => {
-                debug!(
-                    "Certificate callback completed successfully for SNI {:?} (chain certs: {})",
-                    sni,
-                    cert.chain_certs.len()
-                );
-                if let Err(e) = ext::ssl_use_certificate(ssl, &cert.leaf_cert) {
-                    error!("Failed to set certificate: {}", e);
-                    return;
-                }
-                for chain_cert in &cert.chain_certs {
-                    if let Err(e) = ext::ssl_add_chain_cert(ssl, chain_cert) {
-                        error!("Failed to add chain certificate: {}", e);
-                        return;
-                    }
-                }
-                if let Err(e) = ext::ssl_use_private_key(ssl, &cert.private_key) {
-                    error!("Failed to set private key: {}", e);
-                    return;
-                }
-            }
-            None => {
-                warn!("TLS handshake rejected: no certificate configured for SNI {domain}");
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::acme::CertKeyPair;
+    use async_trait::async_trait;
     use chrono::{Duration, Utc};
     use pingora::apps::ServerApp;
     use pingora::protocols::Stream;
